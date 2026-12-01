@@ -36,3 +36,6 @@ cert.der
 /.cargo/config.toml
 
 __pycache__/
+
+# CI 本地缓存（scripts/check_clippy.py）
+.ci/
