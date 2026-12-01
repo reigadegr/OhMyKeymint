@@ -48,10 +48,11 @@ use x509_cert::spki::{
     SubjectPublicKeyInfoOwned as X509SubjectPublicKeyInfoOwned,
 };
 use x509_cert::{
+    attr::AttributeTypeAndValue,
     certificate::Version,
     ext::pkix::{constraints::BasicConstraints, KeyUsage, KeyUsages},
     ext::{Extension, Extensions},
-    name::Name,
+    name::{Name, RdnSequence, RelativeDistinguishedName},
     time::Time,
 };
 
@@ -1431,11 +1432,192 @@ impl From<keymint::VerifiedBootState> for VerifiedBootState {
     }
 }
 
+/// X.520 organization attribute (`O`), cf. RFC 4519 s2.19.
+const ORGANIZATION_ATTRIBUTE_OID: X509ObjectIdentifier =
+    X509ObjectIdentifier::new_unwrap("2.5.4.10");
+
+/// Subject organization used to mark a StrongBox attestation intermediate.
+const STRONGBOX_ORGANIZATION: &str = "StrongBox";
+
+/// String form of the StrongBox organization attribute, cf. RFC 4514.
+const STRONGBOX_ORGANIZATION_ATTRIBUTE: &str = "O=StrongBox";
+
+/// Indication of whether a DER-encoded `Name` carries the StrongBox organization attribute.
+pub(crate) fn subject_marks_strongbox(subject_der: &[u8]) -> Result<bool, Error> {
+    let subject = <Name as x509_der::Decode>::from_der(subject_der)
+        .map_err(|e| x509_der_error(e, format_args!("failed to parse certificate subject")))?;
+    Ok(subject
+        .organization()
+        .ok()
+        .flatten()
+        .map(|organization| {
+            organization.value().trim().eq_ignore_ascii_case(STRONGBOX_ORGANIZATION)
+        })
+        .unwrap_or(false))
+}
+
+/// Build a subject that carries the StrongBox organization attribute.
+///
+/// Attributes of `original` are retained with the exception of its organization, which is replaced
+/// so that only one `O` value is present.
+fn strongbox_subject(original: &Name) -> Result<Name, Error> {
+    let mut sequence = RdnSequence::from(original.clone());
+    let entries = sequence.as_mut();
+    entries.retain(|rdn| rdn.iter().all(|attribute| attribute.oid != ORGANIZATION_ATTRIBUTE_OID));
+    let organization = <AttributeTypeAndValue as core::str::FromStr>::from_str(
+        STRONGBOX_ORGANIZATION_ATTRIBUTE,
+    )
+    .map_err(|e| x509_der_error(e, format_args!("failed to build StrongBox organization")))?;
+    entries.push(RelativeDistinguishedName::try_from(std::vec![organization]).map_err(|e| {
+        x509_der_error(e, format_args!("failed to build StrongBox organization name"))
+    })?);
+    let encoded = x509_der_encode(&sequence)
+        .map_err(|e| x509_der_error(e, format_args!("failed to encode StrongBox subject")))?;
+    <Name as x509_der::Decode>::from_der(&encoded)
+        .map_err(|e| x509_der_error(e, format_args!("failed to reload StrongBox subject")))
+}
+
+/// Build CA extensions for a derived intermediate certificate.
+///
+/// The attestation extension is dropped because it may only appear on the attested leaf, and the
+/// key usage and basic constraints of the original certificate are replaced so the derived
+/// certificate is a usable issuer.
+fn strongbox_ca_extensions(original: Option<Extensions>) -> Result<Extensions, Error> {
+    let mut extensions = Extensions::new();
+    for extension in original.unwrap_or_default() {
+        if extension.extn_id == KeyUsage::OID
+            || extension.extn_id == BasicConstraints::OID
+            || extension.extn_id == X509_ATTESTATION_EXTENSION_OID
+        {
+            continue;
+        }
+        extensions.push(extension);
+    }
+
+    let mut key_usage_bits = FlagSet::<KeyUsages>::default();
+    key_usage_bits |= KeyUsages::DigitalSignature;
+    key_usage_bits |= KeyUsages::KeyCertSign;
+    let key_usage = x509_der_encode(&KeyUsage(key_usage_bits))
+        .map_err(|e| x509_der_error(e, format_args!("failed to encode KeyUsage")))?;
+    extensions.push(Extension {
+        extn_id: KeyUsage::OID,
+        critical: true,
+        extn_value: X509OctetString::new(key_usage)
+            .map_err(|e| x509_der_error(e, format_args!("failed to build KeyUsage extension")))?,
+    });
+
+    let constraints = x509_der_encode(&BasicConstraints { ca: true, path_len_constraint: None })
+        .map_err(|e| x509_der_error(e, format_args!("failed to encode BasicConstraints")))?;
+    extensions.push(Extension {
+        extn_id: BasicConstraints::OID,
+        critical: true,
+        extn_value: X509OctetString::new(constraints).map_err(|e| {
+            x509_der_error(e, format_args!("failed to build BasicConstraints extension"))
+        })?,
+    });
+    Ok(extensions)
+}
+
+/// Re-issue a certificate as an intermediate whose subject carries the StrongBox organization.
+///
+/// The derived certificate keeps the public key, validity, and signature algorithm of `encoded`, is
+/// issued by the original subject, and is signed with `sign`. Inserted between an attestation leaf
+/// and `encoded`, it leaves every issuer/subject link and every signature verifiable using only the
+/// key material that the keybox provides.
+///
+/// Returns the DER encoding of the new subject and of the derived certificate.
+pub(crate) fn reissue_as_strongbox_intermediate(
+    encoded: &[u8],
+    sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, Error>,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let original = <Certificate as x509_der::Decode>::from_der(encoded)
+        .map_err(|e| x509_der_error(e, format_args!("failed to parse attestation certificate")))?;
+    let mut tbs_cert = original.tbs_certificate;
+
+    let subject = strongbox_subject(&tbs_cert.subject)?;
+    let subject_der = x509_der_encode(&subject)
+        .map_err(|e| x509_der_error(e, format_args!("failed to encode StrongBox subject")))?;
+
+    tbs_cert.issuer = tbs_cert.subject.clone();
+    tbs_cert.subject = subject;
+    tbs_cert.issuer_unique_id = None;
+    tbs_cert.subject_unique_id = None;
+    tbs_cert.extensions = Some(strongbox_ca_extensions(tbs_cert.extensions.take())?);
+
+    let tbs_data = x509_der_encode(&tbs_cert)
+        .map_err(|e| x509_der_error(e, format_args!("failed to encode intermediate tbsCert")))?;
+    let sig_data = sign(&tbs_data)?;
+    let derived = certificate(tbs_cert, &sig_data)?;
+    let derived_der = x509_der_encode(&derived).map_err(|e| {
+        x509_der_error(e, format_args!("failed to encode intermediate certificate"))
+    })?;
+
+    Ok((subject_der, derived_der))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{AttestationIdInfo, KeyMintHalVersion};
     use std::vec;
+
+    /// Self-signed EC certificate with `O=TEE`, a leaf key usage, and both the Android attestation
+    /// extension and an RKP provisioning extension.
+    const TEE_LEAF_CERTIFICATE: &str = concat!(
+        "3082018c30820131a00302010202021234300a06082a8648ce3d04030230143112301006035504030c09546573742052",
+        "6f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a3043310b300906035504061302",
+        "5553310c300a060355040a0c035445453126302406035504030c1d54657374204174746573746174696f6e20496e7465",
+        "726d6564696174653059301306072a8648ce3d020106082a8648ce3d030107034200047957b78f2c65408a67236d6577",
+        "4fe08cbca5164e5de5aa6e93ca6ac82c668f29c8b06df465cfc0a5c19b2a09b279e4067d5c069aa509f668b6efafb225",
+        "8a5a6ca3443042300c0603551d130101ff04023000300e0603551d0f0101ff0404030207803010060a2b06010401d679",
+        "020111040230003010060a2b06010401d67902011e04020102300a06082a8648ce3d0403020349003046022100a152d7",
+        "74ea57a2ca4c80114fa17ce0c693c148d73a2156fd2cf7ee334d9197aa022100e0cc1575ce79f589863506d6ece5766a",
+        "6f0cf5d5070dd9f92f898593e7275011",
+    );
+
+    #[test]
+    fn strongbox_intermediate_keeps_chain_links_and_ca_extensions() {
+        let encoded = hex::decode(TEE_LEAF_CERTIFICATE).unwrap();
+        let original = x509_cert::Certificate::from_der(&encoded).unwrap();
+        let original_subject = original.tbs_certificate().subject().to_der().unwrap();
+        assert!(!subject_marks_strongbox(&original_subject).unwrap());
+
+        let (subject_der, derived_der) =
+            reissue_as_strongbox_intermediate(&encoded, |_| Ok(std::vec![0x30, 0x00])).unwrap();
+        assert!(subject_marks_strongbox(&subject_der).unwrap());
+
+        let derived = x509_cert::Certificate::from_der(&derived_der).unwrap();
+        let tbs = derived.tbs_certificate();
+
+        // The derived certificate is issued by the original subject, so the chain link and the
+        // signature made with the keybox attestation key both stay valid.
+        assert_eq!(tbs.issuer().to_der().unwrap(), original_subject);
+        assert_eq!(tbs.subject().to_der().unwrap(), subject_der);
+        assert_eq!(
+            tbs.subject_public_key_info(),
+            original.tbs_certificate().subject_public_key_info()
+        );
+        assert_eq!(tbs.validity(), original.tbs_certificate().validity());
+        assert_eq!(
+            tbs.serial_number().as_bytes(),
+            original.tbs_certificate().serial_number().as_bytes()
+        );
+        assert_eq!(derived.signature_algorithm(), original.signature_algorithm());
+        assert_eq!(derived.signature().as_bytes(), Some(&[0x30, 0x00][..]));
+
+        // Leaf usages are replaced so the certificate can issue.
+        let (_, constraints) = tbs.get_extension::<BasicConstraints>().unwrap().unwrap();
+        assert!(constraints.ca);
+        let (_, key_usage) = tbs.get_extension::<KeyUsage>().unwrap().unwrap();
+        assert!(key_usage.key_cert_sign() && key_usage.digital_signature());
+
+        // The attestation extension is dropped, unrelated extensions are preserved.
+        let extensions = tbs.extensions().unwrap();
+        assert!(!extensions.iter().any(|e| e.extn_id == X509_ATTESTATION_EXTENSION_OID));
+        assert!(extensions
+            .iter()
+            .any(|e| e.extn_id == X509ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.1.30")));
+    }
 
     #[test]
     fn test_rsa_signature_algorithm_has_null_parameters() {

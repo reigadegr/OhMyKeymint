@@ -1814,6 +1814,14 @@ pub(crate) mod tests {
         )
     }
 
+    pub(crate) fn test_strongbox_ta() -> KeyMintTa {
+        test_ta_with_profile(
+            KeyMintDevice::KEY_MINT_V5,
+            kmr_wire::keymint::SecurityLevel::Strongbox,
+            None,
+        )
+    }
+
     fn test_ta_with_profile(
         version_number: i32,
         security_level: kmr_wire::keymint::SecurityLevel,

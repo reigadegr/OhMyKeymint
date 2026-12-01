@@ -107,8 +107,23 @@ struct AttestationChainInfo {
     /// Subject field from the first certificate in the chain, as an ASN.1 DER encoded `Name` (cf
     /// RFC 5280 s4.1.2.4).
     issuer: Vec<u8>,
+    /// Chain presentation used by the StrongBox security level, derived on first use.
+    strongbox: Option<StrongboxChain>,
     /// Identity digest that the chain was loaded from.
     identity_digest: [u8; 32],
+}
+
+/// Attestation chain presentation for the StrongBox security level.
+///
+/// The keybox chain describes the hardware that actually holds the attestation key, so a keybox
+/// issued for a TEE carries no StrongBox marker. The derived presentation keeps the keybox chain
+/// untouched and inserts an intermediate that is issued by the keybox certificate with the
+/// attestation key itself, which preserves every signature in the chain.
+struct StrongboxChain {
+    /// Subject field of the inserted intermediate, as an ASN.1 DER encoded `Name`.
+    issuer: Vec<u8>,
+    /// Certificate chain from the inserted intermediate to the root.
+    chain: Vec<keymint::Certificate>,
 }
 
 /// KeyMint device implementation, running in secure environment.

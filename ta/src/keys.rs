@@ -14,7 +14,7 @@
 
 //! TA functionality related to key generation/import/upgrade.
 
-use crate::{cert, device, AttestationChainInfo};
+use crate::{cert, device, AttestationChainInfo, StrongboxChain};
 use core::{borrow::Borrow, cmp::Ordering, convert::TryFrom};
 use der::{Decode, Sequence};
 use kmr_common::{
@@ -119,7 +119,41 @@ impl crate::KeyMintTa {
                 .first()
                 .ok_or_else(|| km_err!(KeymintNotConfigured, "empty attestation chain"))?,
         )?;
-        Ok(AttestationChainInfo { chain: chain.to_vec(), issuer, identity_digest })
+        Ok(AttestationChainInfo { chain: chain.to_vec(), issuer, strongbox: None, identity_digest })
+    }
+
+    /// Build the StrongBox presentation of a keybox chain.
+    ///
+    /// A keybox issued for a TEE carries no StrongBox marker in any certificate subject, but the
+    /// keybox provides the private key of `chain[0]`. Inserting an intermediate that is issued by
+    /// `chain[0]`'s subject and signed with the attestation key keeps the chain verifiable while
+    /// giving the StrongBox security level the marker its hardware level implies.
+    ///
+    /// Returns `None` when the chain already carries the marker.
+    fn build_strongbox_chain(
+        &self,
+        chain: &[keymint::Certificate],
+        signing_key: &KeyMaterial,
+    ) -> Result<Option<StrongboxChain>, Error> {
+        let first = chain
+            .first()
+            .ok_or_else(|| km_err!(KeymintNotConfigured, "empty attestation chain"))?;
+        if cert::subject_marks_strongbox(&cert::extract_subject(first)?)? {
+            return Ok(None);
+        }
+
+        let (issuer, encoded) =
+            cert::reissue_as_strongbox_intermediate(&first.encoded_certificate, |tbs_data| {
+                self.sign_cert_data(signing_key.clone(), tbs_data)
+            })?;
+
+        let mut strongbox_chain = vec_try_with_capacity!(chain.len() + 1)?;
+        strongbox_chain.push(keymint::Certificate { encoded_certificate: encoded });
+        for certificate in chain {
+            strongbox_chain.push(certificate.clone());
+        }
+        log::info!("presenting a StrongBox attestation intermediate");
+        Ok(Some(StrongboxChain { issuer, chain: strongbox_chain }))
     }
 
     /// Retrieve the signing information.
@@ -151,16 +185,25 @@ impl crate::KeyMintTa {
             )?),
         };
 
+        if self.is_strongbox() && chain_info.strongbox.is_none() {
+            chain_info.strongbox =
+                self.build_strongbox_chain(&chain_info.chain, &snapshot.signing_key)?;
+        }
+        let (issuer_subject, chain) = match chain_info.strongbox.as_ref() {
+            Some(strongbox) => (strongbox.issuer.clone(), strongbox.chain.clone()),
+            None => (chain_info.issuer.clone(), chain_info.chain.clone()),
+        };
+
         log::info!(
             "using attestation key with subject {:?}",
-            String::from_utf8_lossy(&chain_info.issuer)
+            String::from_utf8_lossy(&issuer_subject)
         );
 
         Ok(SigningInfo {
             attestation_info: None,
             signing_key: snapshot.signing_key,
-            issuer_subject: chain_info.issuer.clone(),
-            chain: chain_info.chain.clone(),
+            issuer_subject,
+            chain,
         })
     }
 

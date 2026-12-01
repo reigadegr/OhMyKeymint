@@ -1066,6 +1066,22 @@ the system Keystore service if they request StrongBox directly. OMK-managed
 StrongBox keys cannot be used while the mask is enabled. Disable the setting and
 soft reboot the userspace to restore the hidden system feature.
 
+### StrongBox attestation chain
+
+The installed keybox describes the hardware that holds the attestation key, so a
+keybox issued for a TEE carries `O=TEE` and no StrongBox marker. The OMK
+StrongBox security level therefore presents the keybox chain with one extra
+intermediate in front of it: the certificate is issued by the keybox
+certificate's subject, carries the attestation key's public key, replaces that
+certificate's organization with `O=StrongBox`, and is signed with the attestation
+key itself. Every issuer/subject link and every signature in the returned chain
+stays verifiable, and the keybox file is not modified.
+
+The TEE security level always returns the keybox chain unchanged, and a keybox
+whose own certificate already carries `O=StrongBox` is returned unchanged at both
+levels. Applications that pin an exact certificate count see one more certificate
+on the StrongBox level.
+
 ## `injector.toml`
 
 ### Complete annotated example

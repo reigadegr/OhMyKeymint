@@ -2431,6 +2431,82 @@ w1IdYIg2Wxg7yHcQZemFQg==
         assert_keybox_produces_verifiable_rsa_and_ec_attestations(imported, KeyAlgorithm::Ec);
     }
 
+    #[test]
+    fn strongbox_level_inserts_a_verifiable_strongbox_intermediate() {
+        use crate::keymaster::keymint_device::tests::{set_boot_info, test_strongbox_ta, test_ta};
+        use kmr_wire::{
+            keymint::{Algorithm, DateTime, Digest, EcCurve, KeyParam, KeyPurpose},
+            GenerateKeyRequest, PerformOpReq, PerformOpRsp, SetHalInfoRequest,
+        };
+
+        struct TestSigningInfo(KeyBox);
+        impl RetrieveCertSigningInfo for TestSigningInfo {
+            fn signing_info(&self, key_type: SigningKeyType) -> Result<SigningInfoSnapshot, Error> {
+                self.0.signing_info(key_type)
+            }
+        }
+
+        fn attested_chain(mut ta: kmr_ta::KeyMintTa) -> Vec<keymint::Certificate> {
+            assert_eq!(set_boot_info(&mut ta), 0);
+            assert_eq!(
+                ta.process_req(PerformOpReq::SetHalInfo(SetHalInfoRequest {
+                    os_version: 150000,
+                    os_patchlevel: 202609,
+                    vendor_patchlevel: 20260901,
+                }))
+                .error_code,
+                0
+            );
+            ta.set_sign_info(Some(Box::new(TestSigningInfo(KeyBox::new()))));
+            let response = ta.process_req(PerformOpReq::DeviceGenerateKey(GenerateKeyRequest {
+                key_params: vec![
+                    KeyParam::Algorithm(Algorithm::Ec),
+                    KeyParam::Purpose(KeyPurpose::Sign),
+                    KeyParam::EcCurve(EcCurve::P256),
+                    KeyParam::Digest(Digest::Sha256),
+                    KeyParam::NoAuthRequired,
+                    KeyParam::AttestationChallenge(b"strongbox-marker".to_vec()),
+                    KeyParam::AttestationApplicationId(b"test".to_vec()),
+                    KeyParam::CertificateNotBefore(DateTime { ms_since_epoch: 0 }),
+                    KeyParam::CertificateNotAfter(DateTime { ms_since_epoch: 2_000_000_000_000 }),
+                ],
+                attestation_key: None,
+            }));
+            assert_eq!(response.error_code, 0, "{response:?}");
+            let Some(PerformOpRsp::DeviceGenerateKey(response)) = response.rsp else {
+                panic!("unexpected generate response")
+            };
+            response.ret.certificate_chain
+        }
+
+        // The TEE level presents the keybox chain unchanged.
+        let tee = attested_chain(test_ta());
+        assert_eq!(tee.len(), 3);
+
+        // The StrongBox level inserts one intermediate in front of the keybox chain.
+        let strongbox = attested_chain(test_strongbox_ta());
+        assert_eq!(strongbox.len(), tee.len() + 1);
+        assert_eq!(&strongbox[2..], &tee[1..]);
+
+        let (_, leaf) = parse_x509_certificate(&strongbox[0].encoded_certificate).unwrap();
+        let (_, marker) = parse_x509_certificate(&strongbox[1].encoded_certificate).unwrap();
+        let (_, keybox_leaf) = parse_x509_certificate(&strongbox[2].encoded_certificate).unwrap();
+
+        // Every issuer/subject link and every signature stays verifiable.
+        assert_eq!(leaf.issuer(), marker.subject());
+        assert_eq!(marker.issuer(), keybox_leaf.subject());
+        marker.verify_signature(Some(keybox_leaf.public_key())).unwrap();
+        leaf.verify_signature(Some(marker.public_key())).unwrap();
+
+        let organization = marker
+            .subject()
+            .iter_attributes()
+            .find(|attribute| attribute.attr_type().to_id_string() == "2.5.4.10")
+            .and_then(|attribute| attribute.as_str().ok())
+            .expect("derived intermediate has no organization attribute");
+        assert!(organization.eq_ignore_ascii_case("StrongBox"), "{organization}");
+    }
+
     fn assert_keybox_produces_verifiable_rsa_and_ec_attestations(
         keybox: KeyBox,
         signer: KeyAlgorithm,
