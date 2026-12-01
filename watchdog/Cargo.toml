@@ -12,5 +12,5 @@ license = "Apache-2.0"
 
 
 [dependencies]
-time = { version = "0.3.45", features = ["formatting", "parsing"] }
-log = "0.4.34"
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+log = "0.4.35"

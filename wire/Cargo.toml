@@ -25,7 +25,7 @@ ciborium-io = "0.2.2"
 coset = "0.4.2"
 enumn = "0.1.14"
 kmr-derive = { path = "../derive", version = "0.1.0" }
-zeroize = { version = "1.9.1", features = ["alloc", "zeroize_derive"] }
+zeroize = { version = "1.9.2", features = ["alloc", "zeroize_derive"] }
 
 [dev-dependencies]
 hex = "0.4.3"
