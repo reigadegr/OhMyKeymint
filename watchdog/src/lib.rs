@@ -68,8 +68,16 @@ impl Record {
     // the watchdog started), but it's _really_ useful to get a starting wall time for overrunning
     // watchdogs.
     fn started_utc(&self) -> String {
-        let started_utc = chrono::Utc::now() - self.started.elapsed();
-        format!("{}", started_utc.format("%m-%d %H:%M:%S%.3f UTC"))
+        static FORMAT: std::sync::OnceLock<time::format_description::OwnedFormatItem> =
+            std::sync::OnceLock::new();
+        let format = FORMAT.get_or_init(|| {
+            time::format_description::parse_owned::<2>(
+                "[month]-[day] [hour]:[minute]:[second].[subsecond digits:3] UTC",
+            )
+            .expect("static time format description")
+        });
+        let started_utc = time::OffsetDateTime::now_utc() - self.started.elapsed();
+        started_utc.format(format).unwrap_or_default()
     }
 }
 

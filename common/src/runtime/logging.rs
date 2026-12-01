@@ -27,13 +27,240 @@ use std::{eprintln, format, vec::Vec};
 
 use anyhow::{anyhow, Context as _};
 use log::{Level, LevelFilter, Log, Metadata as LogMetadata, Record};
-use log4rs::append::console::ConsoleAppender;
 use log4rs::append::Append;
 use log4rs::config::{Appender, Config, Root};
-use log4rs::encode::pattern::PatternEncoder;
-use log4rs::encode::{writer::simple::SimpleWriter, Encode};
+use log4rs::encode::writer::ansi::AnsiWriter;
+use log4rs::encode::{Color, Encode, Style};
+use time::format_description::OwnedFormatItem;
+use time::OffsetDateTime;
 
 pub const DEFAULT_MAX_LOG_SIZE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// log4rs 的 `encode::Write`：把编码结果收集到内存，供文件 appender 落盘。
+struct VecWriter(Vec<u8>);
+
+impl io::Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl log4rs::encode::Write for VecWriter {}
+
+/// 等价于 log4rs 的 `ConsoleAppender`，但不引入会拖进 chrono 的 `pattern_encoder` 特性。
+#[derive(Debug)]
+struct ConsoleSink {
+    encoder: Box<dyn Encode>,
+}
+
+impl ConsoleSink {
+    fn new(pattern: &str) -> Self {
+        Self { encoder: Box::new(LineEncoder::new(pattern)) }
+    }
+}
+
+impl Append for ConsoleSink {
+    fn append(&self, record: &Record) -> anyhow::Result<()> {
+        // 与 log4rs ConsoleAppender 的 ColorMode::Auto 一致：stdout 不是终端时不落任何字节。
+        #[cfg(unix)]
+        if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
+            return Ok(());
+        }
+        let stdout = io::stdout();
+        let mut handle = stdout.lock();
+        let mut writer = AnsiWriter(&mut handle);
+        self.encoder.encode(&mut writer, record)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn flush(&self) {}
+}
+
+/// 日志 pattern 的一小部分实现，覆盖本项目实际使用的占位符：
+/// `{d(fmt)(utc)}`、`{h(...)}`、`{l}`、`{M}`、`{t}`、`{f}`、`{L}`、`{m}`、`{n}`。
+#[derive(Debug)]
+enum PatternPart {
+    Literal(String),
+    Message,
+    Newline,
+    Level,
+    ModulePath,
+    Target,
+    File,
+    Line,
+    /// 预编译的 UTC 时间格式。
+    Date(OwnedFormatItem),
+    Highlight(Vec<PatternPart>),
+}
+
+#[derive(Debug)]
+pub struct LineEncoder {
+    parts: Vec<PatternPart>,
+}
+
+impl LineEncoder {
+    pub fn new(pattern: &str) -> Self {
+        Self { parts: parse_pattern(pattern) }
+    }
+}
+
+impl Encode for LineEncoder {
+    fn encode(&self, w: &mut dyn log4rs::encode::Write, record: &Record) -> anyhow::Result<()> {
+        render_parts(&self.parts, w, record)
+    }
+}
+
+fn render_parts(
+    parts: &[PatternPart],
+    w: &mut dyn log4rs::encode::Write,
+    record: &Record,
+) -> anyhow::Result<()> {
+    for part in parts {
+        match part {
+            PatternPart::Literal(text) => w.write_all(text.as_bytes())?,
+            PatternPart::Message => write!(w, "{}", record.args())?,
+            PatternPart::Newline => w.write_all(b"\n")?,
+            PatternPart::Level => write!(w, "{}", record.level())?,
+            PatternPart::ModulePath => write!(w, "{}", record.module_path().unwrap_or_default())?,
+            PatternPart::Target => write!(w, "{}", record.target())?,
+            PatternPart::File => write!(w, "{}", record.file().unwrap_or_default())?,
+            PatternPart::Line => write!(w, "{}", record.line().unwrap_or_default())?,
+            PatternPart::Date(format) => {
+                let stamp = OffsetDateTime::now_utc().format(format).unwrap_or_default();
+                w.write_all(stamp.as_bytes())?;
+            }
+            PatternPart::Highlight(inner) => {
+                w.set_style(&level_style(record.level()))?;
+                render_parts(inner, w, record)?;
+                w.set_style(&Style::new())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn level_style(level: Level) -> Style {
+    let mut style = Style::new();
+    match level {
+        Level::Error => {
+            style.text(Color::Red).intense(true);
+        }
+        Level::Warn => {
+            style.text(Color::Yellow);
+        }
+        Level::Info => {
+            style.text(Color::Green);
+        }
+        Level::Trace => {
+            style.text(Color::Cyan);
+        }
+        Level::Debug => {}
+    }
+    style
+}
+
+fn parse_pattern(pattern: &str) -> Vec<PatternPart> {
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        let (before, tail) = rest.split_at(open);
+        literal.push_str(before);
+        let Some(close) = matching_brace(tail) else {
+            literal.push_str(tail);
+            rest = "";
+            break;
+        };
+        if !literal.is_empty() {
+            parts.push(PatternPart::Literal(std::mem::take(&mut literal)));
+        }
+        parts.push(parse_directive(&tail[1..close]));
+        rest = &tail[close + 1..];
+    }
+    literal.push_str(rest);
+    if !literal.is_empty() {
+        parts.push(PatternPart::Literal(literal));
+    }
+    parts
+}
+
+fn matching_brace(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_directive(directive: &str) -> PatternPart {
+    match directive {
+        "m" => PatternPart::Message,
+        "n" => PatternPart::Newline,
+        "l" => PatternPart::Level,
+        "M" => PatternPart::ModulePath,
+        "t" => PatternPart::Target,
+        "f" => PatternPart::File,
+        "L" => PatternPart::Line,
+        _ => {
+            if let Some(inner) =
+                directive.strip_prefix("h(").and_then(|rest| rest.strip_suffix(')'))
+            {
+                PatternPart::Highlight(parse_pattern(inner))
+            } else if let Some(rest) = directive.strip_prefix("d(") {
+                PatternPart::Date(parse_utc_format(rest))
+            } else {
+                PatternPart::Literal(format!("{{{directive}}}"))
+            }
+        }
+    }
+}
+
+/// 把 `%Y-%m-%d %H:%M:%S %Z)(utc` 这类 strftime 片段编译成 time 的格式描述。
+fn parse_utc_format(rest: &str) -> OwnedFormatItem {
+    let spec = rest.split(")(").next().unwrap_or(rest);
+    let mut description = String::new();
+    let mut chars = spec.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            description.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => description.push_str("[year]"),
+            Some('m') => description.push_str("[month]"),
+            Some('d') => description.push_str("[day]"),
+            Some('H') => description.push_str("[hour]"),
+            Some('M') => description.push_str("[minute]"),
+            Some('S') => description.push_str("[second]"),
+            Some('F') => description.push_str("[year]-[month]-[day]"),
+            Some('T') => description.push_str("[hour]:[minute]:[second]"),
+            Some('Z') => description.push_str("UTC"),
+            Some(other) => description.push_str(&format!("%{other}")),
+            None => description.push('%'),
+        }
+    }
+    time::format_description::parse_owned::<2>(&description).unwrap_or_else(|_| {
+        time::format_description::parse_owned::<2>(
+            "[year]-[month]-[day] [hour]:[minute]:[second] UTC",
+        )
+        .expect("static format description")
+    })
+}
 
 const MAX_RATE_LIMIT_SITES: usize = 512;
 const WARNING_WINDOW: Duration = Duration::from_secs(30);
@@ -302,7 +529,7 @@ fn rotate_existing_log_file(path: &Path) -> io::Result<()> {
 
 impl Append for LockedRotatingFileAppender {
     fn append(&self, record: &Record) -> anyhow::Result<()> {
-        let mut encoded = SimpleWriter(Vec::new());
+        let mut encoded = VecWriter(Vec::new());
         self.encoder
             .encode(&mut encoded, record)
             .with_context(|| format!("failed to encode {}", self.path.display()))?;
@@ -404,8 +631,7 @@ pub fn build_console_file_config<P: AsRef<Path>>(
         .map(|target| target != Path::new("/dev/null"))
         .unwrap_or(true)
     {
-        let stdout =
-            ConsoleAppender::builder().encoder(Box::new(PatternEncoder::new(pattern))).build();
+        let stdout = ConsoleSink::new(pattern);
         builder = builder.appender(Appender::builder().build("stdout", Box::new(stdout)));
         root = root.appender("stdout");
     }
@@ -422,7 +648,7 @@ pub fn build_console_file_config<P: AsRef<Path>>(
     }
 
     let file_logging_ready =
-        match LockedRotatingFileAppender::new(path, Box::new(PatternEncoder::new(pattern))) {
+        match LockedRotatingFileAppender::new(path, Box::new(LineEncoder::new(pattern))) {
             Ok(file) => {
                 builder = builder.appender(Appender::builder().build("file", Box::new(file)));
                 root = root.appender("file");
@@ -448,6 +674,26 @@ mod tests {
     use log::Level;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn encoder_keeps_the_previous_pattern_layout() {
+        let encoder = LineEncoder::new("{d(%Y-%m-%d %H:%M:%S %Z)(utc)} [{h({l})}] {M} - {m}{n}");
+        let record = Record::builder()
+            .level(Level::Info)
+            .target("logging-test")
+            .module_path(Some("omk::runtime"))
+            .args(format_args!("hello"))
+            .build();
+        let mut writer = VecWriter(Vec::new());
+        encoder.encode(&mut writer, &record).unwrap();
+        let line = String::from_utf8(writer.0).unwrap();
+
+        // 形如 "2026-12-01 09:35:12 UTC [INFO] omk::runtime - hello\n"
+        assert!(line.ends_with(" UTC [INFO] omk::runtime - hello\n"), "{line}");
+        assert_eq!(line.len(), "2026-12-01 09:35:12 UTC [INFO] omk::runtime - hello\n".len());
+        // 文件 appender 不支持样式，因此不应出现 ANSI 转义。
+        assert!(!line.contains('\u{1b}'), "{line}");
+    }
 
     #[derive(Clone, Default)]
     struct CapturedLogger {
@@ -612,8 +858,7 @@ mod tests {
         fs::write(&lock_path, b"legacy").unwrap();
 
         let appender =
-            LockedRotatingFileAppender::new(&path, Box::new(PatternEncoder::new("{m}{n}")))
-                .unwrap();
+            LockedRotatingFileAppender::new(&path, Box::new(LineEncoder::new("{m}{n}"))).unwrap();
         append_message(&appender, "hello");
 
         assert_eq!(log_lines(&path), ["hello"]);
@@ -627,7 +872,7 @@ mod tests {
         let parent = path.parent().unwrap();
         let appender = LockedRotatingFileAppender::with_max_size(
             &path,
-            Box::new(PatternEncoder::new("{m}{n}")),
+            Box::new(LineEncoder::new("{m}{n}")),
             8,
         )
         .unwrap();
@@ -647,13 +892,13 @@ mod tests {
         let parent = path.parent().unwrap();
         let first = LockedRotatingFileAppender::with_max_size(
             &path,
-            Box::new(PatternEncoder::new("{m}{n}")),
+            Box::new(LineEncoder::new("{m}{n}")),
             8,
         )
         .unwrap();
         let second = LockedRotatingFileAppender::with_max_size(
             &path,
-            Box::new(PatternEncoder::new("{m}{n}")),
+            Box::new(LineEncoder::new("{m}{n}")),
             8,
         )
         .unwrap();
