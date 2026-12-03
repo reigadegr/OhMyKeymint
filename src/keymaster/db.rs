@@ -3556,10 +3556,12 @@ mod tests {
     const TEST_NAMESPACE: i64 = 10001;
 
     #[test]
-    fn generated_key_ids_are_positive() {
+    fn generated_key_ids_are_nonzero() {
+        // Key ids cover the whole signed i64 range like upstream keystore2, so
+        // freshness means "not the reserved zero", not "positive".
         for _ in 0..64 {
             let id = KeystoreDB::insert_with_retry(|_| Ok(1)).unwrap();
-            assert!(id > 0);
+            assert_ne!(id, 0);
         }
     }
 
