@@ -10,6 +10,8 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
 };
 
 use rand_core::{OsRng, RngCore};
@@ -22,6 +24,8 @@ use crate::{
 };
 
 pub const ROOT: &str = "/data/misc/keystore/omk/data/soter";
+/// Android's package name/uid table, the second input of the uid selection.
+const PACKAGES_LIST: &str = "/data/system/packages.list";
 const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_APPS: usize = 512;
 
@@ -352,8 +356,47 @@ pub fn app_uids(config: &Config) -> Result<Vec<u32>, String> {
     if !config.enabled || config.apps.is_empty() {
         return Ok(Vec::new());
     }
-    let packages = fs::read_to_string("/data/system/packages.list").map_err(|e| e.to_string())?;
+    let packages = fs::read_to_string(PACKAGES_LIST).map_err(|e| e.to_string())?;
     Ok(config.selected_uids(&packages))
+}
+
+/// Authorization selection cached across requests.
+///
+/// Rebuilding it walks the whole package table once per configured application,
+/// while the host asks on a sub-second cadence; the answer is therefore reused
+/// until the identity file or the package table changes.
+pub fn cached_app_uids() -> Result<Vec<u32>, String> {
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.uids()
+}
+
+/// Modification stamp of one cache input: mtime and length.
+type Stamp = (SystemTime, u64);
+
+static CACHE: Mutex<SelectionCache> = Mutex::new(SelectionCache { stamp: None, uids: Vec::new() });
+
+struct SelectionCache {
+    stamp: Option<(Stamp, Stamp)>,
+    uids: Vec<u32>,
+}
+
+impl SelectionCache {
+    fn uids(&mut self) -> Result<Vec<u32>, String> {
+        let identity = stamp_of(&Path::new(ROOT).join("identities.json"));
+        let stamp = identity.zip(stamp_of(Path::new(PACKAGES_LIST)));
+        // A missing stamp means "unknown", never "unchanged".
+        if stamp.is_some() && self.stamp == stamp {
+            return Ok(self.uids.clone());
+        }
+        self.uids = app_uids(&load()?)?;
+        self.stamp = stamp;
+        Ok(self.uids.clone())
+    }
+}
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 pub fn answer(uid: u32, tx: u32, request: Request) -> Result<Outcome, String> {
@@ -362,7 +405,7 @@ pub fn answer(uid: u32, tx: u32, request: Request) -> Result<Outcome, String> {
         uid,
         tx,
         request,
-        &fs::read_to_string("/data/system/packages.list").map_err(|e| e.to_string())?,
+        &fs::read_to_string(PACKAGES_LIST).map_err(|e| e.to_string())?,
     )
 }
 
@@ -377,7 +420,7 @@ pub fn answer_service(uid: u32, tx: u32, request: &[u8]) -> Result<Option<Vec<u8
         uid,
         tx,
         request,
-        &fs::read_to_string("/data/system/packages.list").map_err(|e| e.to_string())?,
+        &fs::read_to_string(PACKAGES_LIST).map_err(|e| e.to_string())?,
     )
 }
 

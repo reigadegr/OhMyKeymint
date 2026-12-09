@@ -16,6 +16,9 @@ use std::{
 /// host on demand must not be able to finish a scan before the payload loads.
 const FAST_POLL: Duration = Duration::from_millis(250);
 const IDLE_POLL: Duration = Duration::from_secs(5);
+/// Idle ticks between full `/proc` sweeps while a host is already instrumented.
+/// All other ticks only revalidate the pid this supervisor already hooked.
+const FULL_SWEEP_EVERY: u32 = 24;
 const SOTER_HOST_SERVICE: &str = "com.tencent.soter.soterserver/.SoterService";
 /// One-byte switch owned by the Zygisk forge. While it reads 1 the host process
 /// belongs to that payload and this supervisor must not install its own hook.
@@ -36,6 +39,28 @@ pub(crate) fn identity(pid: i32) -> Option<String> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let start = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
     Some(format!("{pid}:{start}"))
+}
+
+/// Live SOTER hosts as `(pid, identity)` pairs.
+///
+/// A full sweep costs a few microseconds per pid here, because `identity` has to
+/// pull the command line out of another process's address space. The host is a
+/// long-lived process, so once its pid is known only that pid is revalidated;
+/// a sweep is left for the first lookup, a lost pid, and the periodic net.
+fn host_identities(known: Option<i32>, sweep: bool) -> Result<Vec<(i32, String)>> {
+    if let Some(pid) = known.filter(|_| !sweep) {
+        return Ok(identity(pid).map(|id| vec![(pid, id)]).unwrap_or_default());
+    }
+    let mut hosts = Vec::new();
+    for entry in fs::read_dir("/proc")?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if let Some(id) = identity(pid) {
+            hosts.push((pid, id));
+        }
+    }
+    Ok(hosts)
 }
 
 fn socket_context_from_host(context: &str) -> Result<String> {
@@ -187,6 +212,8 @@ pub fn run() -> Result<()> {
     // are kept, so the counter stays monotonic.
     soter_ta::stats::publish();
     let mut injected = BTreeSet::new();
+    let mut host: Option<i32> = None;
+    let mut tick: u32 = 0;
     let mut last_state = None;
     log::info!(target: "omk_soter_local", "event=soter path=native_local stage=watch state=started");
     loop {
@@ -197,12 +224,14 @@ pub fn run() -> Result<()> {
         } else if matches!(soter_ta::bridge::active_config(), Ok(Some(_))) {
             let mut live = BTreeSet::new();
             let mut unsupported = 0;
-            for entry in fs::read_dir("/proc")?.flatten() {
-                let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok())
-                else {
-                    continue;
-                };
-                let Some(id) = identity(pid) else { continue };
+            // Probe the host that is already instrumented instead of rescanning
+            // every pid, and keep a periodic sweep so a host that appears while
+            // another one is hooked still gets caught.
+            tick = tick.wrapping_add(1);
+            let sweep = host.is_none() || tick.is_multiple_of(FULL_SWEEP_EVERY);
+            let found = host_identities(host, sweep)?;
+            host = found.first().map(|(pid, _)| *pid);
+            for (pid, id) in found {
                 live.insert(id.clone());
                 if injected.contains(&id) {
                     continue;

@@ -359,8 +359,9 @@ pub fn serve(mut auth: UnixStream, mut calls: UnixStream) -> io::Result<()> {
                 } else {
                     return Err(invalid("Invalid SOTER authorization request"));
                 };
-                let config = identities::load().map_err(io::Error::other)?;
-                let uids = identities::app_uids(&config).map_err(io::Error::other)?;
+                // The host refreshes this selection every few hundred
+                // milliseconds, so reuse it while both inputs are unchanged.
+                let uids = identities::cached_app_uids().map_err(io::Error::other)?;
                 write_frame(&mut auth, &Selection { uids })?;
                 if let Some(events) = observations {
                     events.publish();
