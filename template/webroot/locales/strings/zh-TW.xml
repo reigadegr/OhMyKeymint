@@ -63,6 +63,14 @@
     <string name="pif_choose_device">選擇 Pixel 裝置</string>
     <string name="pif_random_device">隨機</string>
     <string name="pif_refresh_devices">重新整理清單</string>
+    <string name="pif_import_file">匯入 PIF 指紋檔案</string>
+    <string name="pif_import_file_desc">選擇 .pif.prop 或 JSON 設定，匯入的欄位將取代目前 PIF 設定。</string>
+    <string name="pif_import_empty">所選 PIF 檔案為空。</string>
+    <string name="pif_import_too_large">所選 PIF 檔案超過 64 KiB 限制。</string>
+    <string name="pif_preview_import_unavailable">PIF 檔案匯入僅在裝置上可用。</string>
+    <string name="prompt_pif_imported">已匯入 %1$s 的 PIF 指紋，安全性修補程式為 %2$s。</string>
+    <string name="prompt_pif_options_updated">已更新 %1$s 的 PIF 偽裝選項，安全性修補程式為 %2$s。</string>
+    <string name="prompt_pif_import_error">匯入 PIF 指紋失敗：%s</string>
     <string name="pif_preview_apply">預覽變更</string>
     <string name="pif_preview_applied">僅更新瀏覽器預覽，未修改手機設定。</string>
     <string name="pif_applying">正在套用…</string>

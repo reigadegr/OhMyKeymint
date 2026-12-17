@@ -12,33 +12,152 @@
 #include <vector>
 #include "dobby.h"
 #include "lsplant.hpp"
+#include "xz.h"
 #include "engineer_dex.h"
 
 namespace {
+constexpr size_t kMaxElfSize = 128 * 1024 * 1024;
+constexpr size_t kMaxDebugDataSize = 32 * 1024 * 1024;
+constexpr uint32_t kMaxXzDictSize = 1u << 26;
+
+bool decompress_xz(const unsigned char* src, size_t src_size,
+        std::vector<unsigned char>& out) {
+    out.clear();
+    if (!src || src_size == 0) return false;
+
+    static bool crc_initialized = false;
+    if (!crc_initialized) {
+        xz_crc32_init();
+        xz_crc64_init();
+        crc_initialized = true;
+    }
+
+    xz_dec* decoder = xz_dec_init(XZ_DYNALLOC, kMaxXzDictSize);
+    if (!decoder) return false;
+
+    xz_buf buf {};
+    buf.in = src;
+    buf.in_pos = 0;
+    buf.in_size = src_size;
+
+    constexpr size_t kChunkSize = 64 * 1024;
+    out.resize(kChunkSize);
+    buf.out = out.data();
+    buf.out_pos = 0;
+    buf.out_size = out.size();
+
+    bool ok = false;
+    while (true) {
+        const xz_ret ret = xz_dec_run(decoder, &buf);
+        if (ret == XZ_STREAM_END) {
+            out.resize(buf.out_pos);
+            ok = true;
+            break;
+        }
+        if (ret == XZ_UNSUPPORTED_CHECK) {
+            continue;
+        }
+        if (ret != XZ_OK) {
+            break;
+        }
+        if (buf.out_pos == buf.out_size) {
+            if (out.size() >= kMaxDebugDataSize) break;
+            const size_t remaining = kMaxDebugDataSize - out.size();
+            const size_t grow = out.size() < remaining ? out.size() : remaining;
+            out.resize(out.size() + grow);
+            buf.out = out.data();
+            buf.out_size = out.size();
+        } else if (buf.in_pos == buf.in_size) {
+            break;
+        }
+    }
+
+    xz_dec_end(decoder);
+    if (!ok) out.clear();
+    return ok;
+}
+
 struct ArtSymbols {
     std::vector<unsigned char> image;
+    std::vector<unsigned char> debugdata;
     uintptr_t base = 0;
+    uintptr_t load_bias = 0;
+
+    static uintptr_t compute_load_bias(const std::vector<unsigned char>& elf, uintptr_t map_base) {
+        if (elf.size() < sizeof(Elf64_Ehdr)) return map_base;
+        const auto* header = reinterpret_cast<const Elf64_Ehdr*>(elf.data());
+        if (memcmp(header->e_ident, ELFMAG, SELFMAG) || header->e_ident[EI_CLASS] != ELFCLASS64
+                || header->e_phentsize != sizeof(Elf64_Phdr)
+                || header->e_phoff > elf.size()
+                || header->e_phnum > (elf.size() - header->e_phoff) / sizeof(Elf64_Phdr)) {
+            return map_base;
+        }
+        const auto* phdrs = reinterpret_cast<const Elf64_Phdr*>(elf.data() + header->e_phoff);
+        for (size_t i = 0; i < header->e_phnum; ++i) {
+            if (phdrs[i].p_type == PT_LOAD) {
+                return map_base >= phdrs[i].p_vaddr ? map_base - phdrs[i].p_vaddr : map_base;
+            }
+        }
+        return map_base;
+    }
+
+    void load_debugdata() {
+        debugdata.clear();
+        if (image.size() < sizeof(Elf64_Ehdr)) return;
+        const auto* header = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+        if (memcmp(header->e_ident, ELFMAG, SELFMAG) || header->e_ident[EI_CLASS] != ELFCLASS64
+                || header->e_shentsize != sizeof(Elf64_Shdr)
+                || header->e_shoff > image.size()
+                || header->e_shnum > (image.size() - header->e_shoff) / sizeof(Elf64_Shdr)
+                || header->e_shstrndx >= header->e_shnum) {
+            return;
+        }
+        const auto* sections = reinterpret_cast<const Elf64_Shdr*>(image.data() + header->e_shoff);
+        const auto& shstr = sections[header->e_shstrndx];
+        if (shstr.sh_offset > image.size() || shstr.sh_size > image.size() - shstr.sh_offset) {
+            return;
+        }
+        for (size_t i = 0; i < header->e_shnum; ++i) {
+            const auto& section = sections[i];
+            if (section.sh_name >= shstr.sh_size
+                    || section.sh_offset > image.size()
+                    || section.sh_size > image.size() - section.sh_offset
+                    || section.sh_size == 0) {
+                continue;
+            }
+            const char* name = reinterpret_cast<const char*>(
+                    image.data() + shstr.sh_offset + section.sh_name);
+            const void* nul = memchr(name, 0, shstr.sh_size - section.sh_name);
+            if (!nul) continue;
+            std::string_view section_name(name, static_cast<const char*>(nul) - name);
+            if (section_name == ".gnu_debugdata") {
+                decompress_xz(image.data() + section.sh_offset, section.sh_size, debugdata);
+                return;
+            }
+        }
+    }
 
     bool load() {
         FILE* maps = fopen("/proc/self/maps", "re");
         if (!maps) return false;
         char line[4096], path[2048] = {};
         unsigned long start, end, offset;
+        uintptr_t found_base = 0;
         while (fgets(line, sizeof(line), maps)) {
             char candidate[2048] = {};
             if (sscanf(line, "%lx-%lx %*4s %lx %*s %*s %2047s", &start, &end, &offset, candidate) == 4
                     && std::string_view(candidate).ends_with("/libart.so") && offset == 0) {
-                base = start;
+                found_base = start;
                 std::strcpy(path, candidate);
                 break;
             }
         }
         fclose(maps);
-        if (!base) return false;
+        if (!found_base) return false;
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
         struct stat st {};
-        if (fstat(fd, &st) || st.st_size <= 0 || st.st_size > 128 * 1024 * 1024) {
+        if (fstat(fd, &st) || st.st_size <= 0 || static_cast<size_t>(st.st_size) > kMaxElfSize) {
             close(fd); return false;
         }
         image.resize(st.st_size);
@@ -49,36 +168,50 @@ struct ArtSymbols {
             done += count;
         }
         close(fd);
-        return done == image.size();
+        if (done != image.size()) {
+            image.clear();
+            return false;
+        }
+        base = found_base;
+        load_bias = compute_load_bias(image, found_base);
+        load_debugdata();
+        return true;
     }
 
-    void* find(std::string_view name, bool prefix) const {
-        if (image.size() < sizeof(Elf64_Ehdr)) return nullptr;
-        const auto* header = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+    static void* find_in_elf(const std::vector<unsigned char>& elf, uintptr_t bias,
+            std::string_view name, bool prefix) {
+        if (elf.size() < sizeof(Elf64_Ehdr)) return nullptr;
+        const auto* header = reinterpret_cast<const Elf64_Ehdr*>(elf.data());
         if (memcmp(header->e_ident, ELFMAG, SELFMAG) || header->e_ident[EI_CLASS] != ELFCLASS64
                 || header->e_shentsize != sizeof(Elf64_Shdr)
-                || header->e_shoff > image.size()
-                || header->e_shnum > (image.size() - header->e_shoff) / sizeof(Elf64_Shdr)) return nullptr;
-        const auto* sections = reinterpret_cast<const Elf64_Shdr*>(image.data() + header->e_shoff);
+                || header->e_shoff > elf.size()
+                || header->e_shnum > (elf.size() - header->e_shoff) / sizeof(Elf64_Shdr)) return nullptr;
+        const auto* sections = reinterpret_cast<const Elf64_Shdr*>(elf.data() + header->e_shoff);
         for (size_t i = 0; i < header->e_shnum; ++i) {
             const auto& section = sections[i];
             if ((section.sh_type != SHT_SYMTAB && section.sh_type != SHT_DYNSYM)
                     || section.sh_entsize != sizeof(Elf64_Sym) || section.sh_link >= header->e_shnum
-                    || section.sh_offset > image.size() || section.sh_size > image.size() - section.sh_offset) continue;
+                    || section.sh_offset > elf.size() || section.sh_size > elf.size() - section.sh_offset) continue;
             const auto& strings = sections[section.sh_link];
-            if (strings.sh_offset > image.size() || strings.sh_size > image.size() - strings.sh_offset) continue;
-            const auto* symbols = reinterpret_cast<const Elf64_Sym*>(image.data() + section.sh_offset);
+            if (strings.sh_offset > elf.size() || strings.sh_size > elf.size() - strings.sh_offset) continue;
+            const auto* symbols = reinterpret_cast<const Elf64_Sym*>(elf.data() + section.sh_offset);
             for (size_t j = 0; j < section.sh_size / sizeof(Elf64_Sym); ++j) {
                 const auto& symbol = symbols[j];
                 if (!symbol.st_value || symbol.st_shndx == SHN_UNDEF || symbol.st_name >= strings.sh_size) continue;
-                const char* text = reinterpret_cast<const char*>(image.data() + strings.sh_offset + symbol.st_name);
+                const char* text = reinterpret_cast<const char*>(elf.data() + strings.sh_offset + symbol.st_name);
                 const void* nul = memchr(text, 0, strings.sh_size - symbol.st_name);
                 if (!nul) continue;
                 std::string_view candidate(text, static_cast<const char*>(nul) - text);
                 if (prefix ? candidate.starts_with(name) : candidate == name)
-                    return reinterpret_cast<void*>(base + symbol.st_value);
+                    return reinterpret_cast<void*>(bias + symbol.st_value);
             }
         }
+        return nullptr;
+    }
+
+    void* find(std::string_view name, bool prefix) const {
+        if (void* sym = find_in_elf(image, load_bias, name, prefix)) return sym;
+        if (!debugdata.empty()) return find_in_elf(debugdata, load_bias, name, prefix);
         return nullptr;
     }
 };

@@ -76,16 +76,6 @@ impl Default for KeystoreService {
 struct SecurityLevels {
     i_sec_level_by_uuid: HashMap<Uuid, Strong<dyn IKeystoreSecurityLevel>>,
     i_osec_level_by_uuid: HashMap<Uuid, Strong<dyn IOhMySecurityLevel>>,
-    uuid_by_sec_level: HashMap<SecurityLevel, Uuid>,
-}
-
-impl SecurityLevels {
-    fn unregister(&mut self, sec_level: SecurityLevel) -> Option<Uuid> {
-        let cur_uuid = self.uuid_by_sec_level.remove(&sec_level)?;
-        self.i_sec_level_by_uuid.remove(&cur_uuid);
-        self.i_osec_level_by_uuid.remove(&cur_uuid);
-        Some(cur_uuid)
-    }
 }
 
 impl KeystoreService {
@@ -96,8 +86,7 @@ impl KeystoreService {
             ..Default::default()
         };
 
-        let retired = result
-            .retire_stale_keybox_bound_entries()
+        let retired = keybox::retire_stale_keybox_bound_entries()
             .context(err!("retiring stale keybox-bound entries during service startup"))?;
         if retired != 0 {
             log::info!("retired {retired} stale keybox-bound entries during service startup");
@@ -127,138 +116,38 @@ impl KeystoreService {
         Ok(result)
     }
 
-    fn retire_stale_keybox_bound_entries(&self) -> Result<usize> {
-        if !keybox::db_retirement_allowed() {
-            log::debug!(
-                "Skipping stale keybox-bound entry retirement (disabled or keybox fallback active)."
-            );
-            return Ok(0);
-        }
-
-        DB.with(|db| {
-            db.borrow_mut().retire_stale_keybox_bound_entries(keybox::current_identity_digest())
-        })
-    }
-
-    fn ensure_security_levels_current(&self) -> Result<()> {
-        let tee_uuid = Uuid::from(SecurityLevel::TRUSTED_ENVIRONMENT);
-        let refresh_tee = {
-            let security_levels = self.security_levels.read().unwrap();
-            security_levels.uuid_by_sec_level.get(&SecurityLevel::TRUSTED_ENVIRONMENT).copied()
-                != Some(tee_uuid)
-        };
-
-        if refresh_tee {
-            self.register_security_level(SecurityLevel::TRUSTED_ENVIRONMENT)
-                .context(err!("refreshing TEE security level after keybox change"))?;
-        }
-
-        if self.strongbox_enabled {
-            let strongbox_uuid = Uuid::from(SecurityLevel::STRONGBOX);
-            let refresh_strongbox = {
-                let security_levels = self.security_levels.read().unwrap();
-                security_levels.uuid_by_sec_level.get(&SecurityLevel::STRONGBOX).copied()
-                    != Some(strongbox_uuid)
-            };
-
-            if refresh_strongbox {
-                if let Err(error) = self.register_security_level(SecurityLevel::STRONGBOX) {
-                    log::warn!(
-                        "Failed to refresh optional StrongBox security level after keybox change: {error:#}"
-                    );
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     fn register_security_level(&self, sec_level: SecurityLevel) -> Result<()> {
-        debug!("Registering security level {sec_level:?}");
         let uuid = Uuid::from(sec_level);
-
-        let old_uuid_to_terminate = {
-            let security_levels = self.security_levels.read().unwrap();
-            if let Some(&cur_uuid) = security_levels.uuid_by_sec_level.get(&sec_level) {
-                (uuid != cur_uuid).then_some(cur_uuid)
-            } else {
-                None
-            }
-        };
-
-        if let Some(cur_uuid) = old_uuid_to_terminate {
-            log::warn!("Security level {sec_level:?} was registered with a different UUID {cur_uuid:?}, overwriting with {uuid:?}.");
-            log::warn!("Retiring stale keybox-bound entries from database.");
-
-            self.retire_stale_keybox_bound_entries().map_err(|e| {
-                anyhow::anyhow!(err!(
-                    "Failed to retire stale keybox-bound entries for old UUID {cur_uuid:?}: {e:?}"
-                ))
-            })?;
-
-            let mut security_levels = self.security_levels.write().unwrap();
-            if security_levels.uuid_by_sec_level.get(&sec_level) == Some(&cur_uuid) {
-                security_levels.unregister(sec_level);
-                log::warn!(
-                    "Unregistered stale security level {sec_level:?} for UUID {cur_uuid:?}."
-                );
-            }
+        if self.security_levels.read().unwrap().i_sec_level_by_uuid.contains_key(&uuid) {
+            return Ok(());
         }
-
-        let (i_sec_level, i_osec_level) =
-            match KeystoreSecurityLevel::new_binders(sec_level, self.id_rotation_state.clone()) {
-                Result::Ok(v) => v,
-                Err(e) => {
-                    log::error!("Failed to construct security level {sec_level:?}: {e:?}");
-                    return Err(e.context(err!("Trying to construct security level {sec_level:?}")));
-                }
-            };
-
-        let mut security_levels = self.security_levels.write().unwrap();
-        if let Some(cur_uuid) = security_levels.unregister(sec_level) {
-            log::warn!("Security level {sec_level:?} was already registered, overwriting.");
-            if cur_uuid != uuid {
-                log::warn!(
-                    "Overwriting stale security level {sec_level:?} UUID {cur_uuid:?} with {uuid:?}."
-                );
-            }
+        debug!("Registering security level {sec_level:?}");
+        let (binder, private) =
+            KeystoreSecurityLevel::new_binders(sec_level, self.id_rotation_state.clone())?;
+        let mut levels = self.security_levels.write().unwrap();
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            levels.i_sec_level_by_uuid.entry(uuid)
+        {
+            entry.insert(binder);
+            levels.i_osec_level_by_uuid.insert(uuid, private);
         }
-
-        security_levels.i_sec_level_by_uuid.insert(uuid, i_sec_level);
-        security_levels.i_osec_level_by_uuid.insert(uuid, i_osec_level);
-        security_levels.uuid_by_sec_level.insert(sec_level, uuid);
-
         Ok(())
     }
 
-    fn uuid_to_sec_level(&self, uuid: &Uuid) -> SecurityLevel {
-        let security_levels = self.security_levels.read().unwrap();
-        security_levels
-            .uuid_by_sec_level
-            .iter()
-            .find(|(_, v)| **v == *uuid)
-            .map(|(s, _)| *s)
-            .or_else(|| {
-                uuid.is_keybox_bound()
-                    .then(|| uuid.to_security_level())
-                    .flatten()
-                    .filter(|s| security_levels.uuid_by_sec_level.contains_key(s))
-            })
-            .unwrap_or(SecurityLevel::SOFTWARE)
+    fn retry_strongbox_registration(&self, uuid: &Uuid) {
+        if self.strongbox_enabled && *uuid == Uuid::from(SecurityLevel::STRONGBOX) {
+            if let Err(error) = self.register_security_level(SecurityLevel::STRONGBOX) {
+                log::warn!("Failed to register optional StrongBox security level: {error:#}");
+            }
+        }
     }
 
     fn get_i_sec_level_by_uuid(&self, uuid: &Uuid) -> Result<Strong<dyn IKeystoreSecurityLevel>> {
+        self.retry_strongbox_registration(uuid);
         let security_levels = self.security_levels.read().unwrap();
         security_levels
             .i_sec_level_by_uuid
             .get(uuid)
-            .or_else(|| {
-                uuid.is_keybox_bound()
-                    .then(|| uuid.to_security_level())
-                    .flatten()
-                    .and_then(|s| security_levels.uuid_by_sec_level.get(&s))
-                    .and_then(|uuid| security_levels.i_sec_level_by_uuid.get(uuid))
-            })
             .cloned()
             .ok_or_else(Error::sys)
             .context(err!("KeyMint instance for key not found."))
@@ -268,13 +157,10 @@ impl KeystoreService {
         &self,
         sec_level: SecurityLevel,
     ) -> Result<Strong<dyn IKeystoreSecurityLevel>> {
-        self.ensure_security_levels_current()?;
+        let uuid = Uuid::from(sec_level);
+        self.retry_strongbox_registration(&uuid);
         let security_levels = self.security_levels.read().unwrap();
-        if let Some(dev) = security_levels
-            .uuid_by_sec_level
-            .get(&sec_level)
-            .and_then(|uuid| security_levels.i_sec_level_by_uuid.get(uuid))
-        {
+        if let Some(dev) = security_levels.i_sec_level_by_uuid.get(&uuid) {
             Ok(dev.clone())
         } else {
             Err(Error::Km(ErrorCode::HARDWARE_TYPE_UNAVAILABLE))
@@ -286,13 +172,10 @@ impl KeystoreService {
         &self,
         sec_level: SecurityLevel,
     ) -> Result<Strong<dyn IOhMySecurityLevel>> {
-        self.ensure_security_levels_current()?;
+        let uuid = Uuid::from(sec_level);
+        self.retry_strongbox_registration(&uuid);
         let security_levels = self.security_levels.read().unwrap();
-        if let Some(dev) = security_levels
-            .uuid_by_sec_level
-            .get(&sec_level)
-            .and_then(|uuid| security_levels.i_osec_level_by_uuid.get(uuid))
-        {
+        if let Some(dev) = security_levels.i_osec_level_by_uuid.get(&uuid) {
             Ok(dev.clone())
         } else {
             Err(Error::Km(ErrorCode::HARDWARE_TYPE_UNAVAILABLE))
@@ -305,7 +188,6 @@ impl KeystoreService {
         ctx: Option<&CallerInfo>,
         key: &KeyDescriptor,
     ) -> Result<KeyEntryResponse> {
-        self.ensure_security_levels_current()?;
         let caller_uid = calling_uid(ctx);
 
         let _super_key = SUPER_KEY
@@ -342,7 +224,10 @@ impl KeystoreService {
                     nspace: key_id_guard.id(),
                     ..Default::default()
                 },
-                keySecurityLevel: self.uuid_to_sec_level(key_entry.km_uuid()),
+                keySecurityLevel: key_entry
+                    .km_uuid()
+                    .to_security_level()
+                    .unwrap_or(SecurityLevel::SOFTWARE),
                 certificate: key_entry.take_cert(),
                 certificateChain: key_entry.take_cert_chain(),
                 modificationTimeMs: key_entry
@@ -363,7 +248,6 @@ impl KeystoreService {
         public_cert: Option<&[u8]>,
         certificate_chain: Option<&[u8]>,
     ) -> Result<()> {
-        self.ensure_security_levels_current()?;
         let caller_uid = calling_uid(ctx);
         let _super_key = SUPER_KEY
             .read()
@@ -442,7 +326,6 @@ impl KeystoreService {
         domain: Domain,
         namespace: i64,
     ) -> Result<KeyDescriptor> {
-        self.ensure_security_levels_current()?;
         let caller_uid = calling_uid(ctx);
 
         let mut k = match domain {
@@ -515,7 +398,6 @@ impl KeystoreService {
     }
 
     fn delete_key(&self, ctx: Option<&CallerInfo>, key: &KeyDescriptor) -> Result<()> {
-        self.ensure_security_levels_current()?;
         let caller_uid = calling_uid(ctx);
         let _super_key = SUPER_KEY
             .read()
@@ -538,7 +420,6 @@ impl KeystoreService {
         grantee_uid: i32,
         access_vector: KeyPermSet,
     ) -> Result<KeyDescriptor> {
-        self.ensure_security_levels_current()?;
         let caller_uid = calling_uid(ctx);
         let _super_key = SUPER_KEY
             .read()
@@ -560,7 +441,6 @@ impl KeystoreService {
         key: &KeyDescriptor,
         grantee_uid: i32,
     ) -> Result<()> {
-        self.ensure_security_levels_current()?;
         let caller_uid = calling_uid(ctx);
         DB.with(|db| {
             db.borrow_mut().ungrant(key, caller_uid, AppUid(grantee_uid as i64), |k| {
@@ -813,7 +693,6 @@ impl IOhMyKsService for KeystoreService {
             .collect();
 
         keybox::update_ec_keybox(key.to_vec(), chain).map_err(into_logged_binder)?;
-        self.ensure_security_levels_current().map_err(into_logged_binder)?;
         Ok(())
     }
 
@@ -833,7 +712,6 @@ impl IOhMyKsService for KeystoreService {
             .collect();
 
         keybox::update_rsa_keybox(key.to_vec(), chain).map_err(into_logged_binder)?;
-        self.ensure_security_levels_current().map_err(into_logged_binder)?;
         Ok(())
     }
 
@@ -853,5 +731,35 @@ impl IOhMyKsService for KeystoreService {
         };
         crate::plat::resetprop::runtime_isolated_caller_packages(uid, pid)
             .map_err(into_logged_binder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_uuid_keeps_the_registered_binders() {
+        let (_directory, binder, private_level) =
+            super::super::security_level::tests::test_binders();
+        let security_level = SecurityLevel::TRUSTED_ENVIRONMENT;
+        let uuid = Uuid::from(security_level);
+        let service = KeystoreService::default();
+        {
+            let mut levels = service.security_levels.write().unwrap();
+            levels.i_sec_level_by_uuid.insert(uuid, binder.clone());
+            levels.i_osec_level_by_uuid.insert(uuid, private_level.clone());
+        }
+        service.register_security_level(security_level).unwrap();
+        assert_eq!(service.get_i_sec_level_by_uuid(&uuid).unwrap().as_binder(), binder.as_binder());
+        assert_eq!(
+            service.get_security_level(security_level).unwrap().as_binder(),
+            binder.as_binder()
+        );
+        assert_eq!(
+            service.get_iohmy_security_level(security_level).unwrap().as_binder(),
+            private_level.as_binder()
+        );
+        assert!(service.get_security_level(SecurityLevel::STRONGBOX).is_err());
     }
 }

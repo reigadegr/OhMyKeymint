@@ -1,11 +1,13 @@
 package omk.strongbox;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Map;
 
 public final class StrongBoxFeatureMask {
     private static final String SYSTEM_CONFIG_CLASS = "com.android.server.SystemConfig";
+    private static final String ZYGOTE_INIT_CLASS = "com.android.internal.os.ZygoteInit";
     private static final String STRONGBOX_FEATURE = "android.hardware.strongbox_keystore";
 
     private Method availableFeaturesBackup;
@@ -14,9 +16,7 @@ public final class StrongBoxFeatureMask {
     private static native Method hook(Method target, Object owner, Method callback);
 
     public static void install() throws Exception {
-        ClassLoader loader = Thread.currentThread().getContextClassLoader();
-        if (loader == null) loader = ClassLoader.getSystemClassLoader();
-        Class<?> systemConfig = Class.forName(SYSTEM_CONFIG_CLASS, false, loader);
+        Class<?> systemConfig = loadSystemConfigClass();
         Method target = systemConfig.getDeclaredMethod("getAvailableFeatures");
         target.setAccessible(true);
         if (!Map.class.isAssignableFrom(target.getReturnType())) {
@@ -32,6 +32,66 @@ public final class StrongBoxFeatureMask {
         }
         owner.availableFeaturesBackup.setAccessible(true);
         System.err.println("OMK StrongBox feature hook installed");
+    }
+
+    private static Class<?> loadSystemConfigClass() throws ClassNotFoundException {
+        ClassLoader contextLoader = Thread.currentThread().getContextClassLoader();
+        Class<?> found = tryLoadSystemConfig(contextLoader);
+        if (found != null) return found;
+
+        ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
+        if (systemLoader != contextLoader) {
+            found = tryLoadSystemConfig(systemLoader);
+            if (found != null) return found;
+        }
+
+        ClassLoader serverLoader = resolveSystemServerClassLoader(systemLoader);
+        if (serverLoader != null && serverLoader != contextLoader && serverLoader != systemLoader) {
+            found = tryLoadSystemConfig(serverLoader);
+            if (found != null) return found;
+        }
+
+        throw new ClassNotFoundException(SYSTEM_CONFIG_CLASS);
+    }
+
+    private static Class<?> tryLoadSystemConfig(ClassLoader loader) {
+        if (loader == null) return null;
+        try {
+            return Class.forName(SYSTEM_CONFIG_CLASS, false, loader);
+        } catch (ClassNotFoundException ignored) {
+            return null;
+        }
+    }
+
+    private static ClassLoader resolveSystemServerClassLoader(ClassLoader bootLoader) {
+        try {
+            Class<?> zygoteInit = Class.forName(ZYGOTE_INIT_CLASS, false, bootLoader);
+            try {
+                Field cached = zygoteInit.getDeclaredField("sCachedSystemServerClassLoader");
+                cached.setAccessible(true);
+                Object value = cached.get(null);
+                if (value instanceof ClassLoader) {
+                    return (ClassLoader) value;
+                }
+            } catch (Throwable ignored) {
+            }
+            for (String methodName : new String[] {
+                    "getOrCreateSystemServerClassLoader",
+                    "createSystemServerClassLoader"
+            }) {
+                try {
+                    Method getter = zygoteInit.getDeclaredMethod(methodName);
+                    getter.setAccessible(true);
+                    Object value = getter.invoke(null);
+                    if (value instanceof ClassLoader) {
+                        return (ClassLoader) value;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     public Object onAvailableFeatures(Object[] args) throws Throwable {

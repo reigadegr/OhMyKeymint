@@ -367,11 +367,14 @@ pub(crate) fn run_watcher() -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(1);
     for path in [STATE_PATH, "/data/system/packages.list"] {
         let sender = sender.clone();
-        if let Err(error) =
-            file_watch::spawn_path_watcher("omk-auto-app-events", PathBuf::from(path), move |_| {
+        if let Err(error) = file_watch::spawn_path_watcher(
+            "omk-auto-app-events",
+            PathBuf::from(path),
+            false,
+            move |_| {
                 let _ = sender.try_send(());
-            })
-        {
+            },
+        ) {
             log::warn!("automatic app event watcher unavailable: {error:#}");
         }
     }

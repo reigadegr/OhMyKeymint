@@ -30,6 +30,7 @@ pub enum WatchTrigger {
     ReplaceSave,
     Polling,
     Overflow,
+    Rescan,
 }
 
 impl WatchTrigger {
@@ -39,6 +40,7 @@ impl WatchTrigger {
             Self::ReplaceSave => "replace-save",
             Self::Polling => "polling",
             Self::Overflow => "overflow",
+            Self::Rescan => "rescan",
         }
     }
 
@@ -51,7 +53,7 @@ impl WatchTrigger {
             Self::CloseWrite => 0,
             Self::Overflow => 1,
             Self::ReplaceSave => 2,
-            Self::Polling => 3,
+            Self::Polling | Self::Rescan => 3,
         }
     }
 
@@ -65,11 +67,19 @@ impl WatchTrigger {
         if (mask & libc::IN_CLOSE_WRITE) != 0 {
             return Some(Self::CloseWrite);
         }
+        if (mask & (libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_ATTRIB)) != 0 {
+            return Some(Self::Rescan);
+        }
         None
     }
 }
 
-pub fn spawn_path_watcher<F>(thread_name: &str, path: PathBuf, on_change: F) -> Result<()>
+pub fn spawn_path_watcher<F>(
+    thread_name: &str,
+    path: PathBuf,
+    watch_presence: bool,
+    on_change: F,
+) -> Result<()>
 where
     F: Fn(WatchTrigger) + Send + Sync + 'static,
 {
@@ -78,13 +88,13 @@ where
         .name(thread_name.to_string())
         .spawn(move || {
             let mut ready = Some(ready_tx);
-            if let Err(error) = watch_loop_inotify(&path, &on_change, &mut ready) {
+            if let Err(error) = watch_loop_inotify(&path, watch_presence, &on_change, &mut ready) {
                 log::error!(
                     "inotify watcher failed for {}: {}; falling back to polling",
                     path.display(),
                     error
                 );
-                watch_loop_polling(&path, &on_change, &mut ready);
+                watch_loop_polling(&path, watch_presence, &on_change, &mut ready);
             }
         })
         .with_context(|| format!("failed to spawn watcher thread {thread_name}"))?;
@@ -104,12 +114,19 @@ fn signal_ready(ready: &mut Option<SyncSender<()>>) {
     }
 }
 
-fn watch_loop_polling<F>(path: &Path, callback: &F, ready: &mut Option<SyncSender<()>>)
-where
+fn watch_loop_polling<F>(
+    path: &Path,
+    watch_presence: bool,
+    callback: &F,
+    ready: &mut Option<SyncSender<()>>,
+) where
     F: Fn(WatchTrigger) + Send + Sync + 'static,
 {
     let mut last_seen = inspect_path(path);
     signal_ready(ready);
+    if watch_presence {
+        callback(WatchTrigger::Rescan);
+    }
     loop {
         thread::sleep(WATCH_INTERVAL);
 
@@ -124,6 +141,7 @@ where
 
 fn watch_loop_inotify<F>(
     path: &Path,
+    watch_presence: bool,
     callback: &F,
     ready: &mut Option<SyncSender<()>>,
 ) -> io::Result<()>
@@ -151,8 +169,11 @@ where
             format!("watch path contains NUL byte: {}", parent.display()),
         )
     })?;
-    let watch_mask =
+    let mut watch_mask =
         libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_Q_OVERFLOW;
+    if watch_presence {
+        watch_mask |= libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_ATTRIB;
+    }
 
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     if fd < 0 {
@@ -167,10 +188,13 @@ where
         }
         return Err(error);
     }
+    signal_ready(ready);
+    if watch_presence {
+        callback(WatchTrigger::Rescan);
+    }
 
     let watched_name = file_name.as_bytes().to_vec();
     let mut buffer = vec![0u8; 4096];
-    signal_ready(ready);
     loop {
         let read =
             unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
@@ -214,6 +238,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDirectory(PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn optional_file_creation_and_removal_are_observed() {
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = TestDirectory(
+            std::env::temp_dir().join(format!("kmr-watch-{}-{stamp}", std::process::id())),
+        );
+        fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("keybox_strongbox.xml");
+        let observed_path = path.clone();
+        let (sender, receiver) = mpsc::channel();
+        spawn_path_watcher("optional-keybox-test", path.clone(), true, move |trigger| {
+            let _ = sender.send((trigger, observed_path.exists()));
+        })
+        .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (WatchTrigger::Rescan, false)
+        );
+        fs::write(&path, b"probe").unwrap();
+        loop {
+            if receiver.recv_timeout(Duration::from_secs(3)).unwrap().1 {
+                break;
+            }
+        }
+        fs::remove_file(&path).unwrap();
+        loop {
+            let (trigger, present) = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+            if !present && matches!(trigger, WatchTrigger::Rescan | WatchTrigger::Polling) {
+                break;
+            }
+        }
+    }
 
     #[test]
     fn higher_priority_trigger_is_retained() {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Rust adaptation of KOWX712/PlayIntegrityFix v4.9-inject-s property_virtualizer.
+// Rust adaptation of KOWX712/PlayIntegrityFix v4.10-inject-s property_virtualizer.
 // See docs/THIRD_PARTY.md. Only the current child process is changed.
 use std::{
     ffi::{CStr, CString, c_void},
@@ -266,7 +266,7 @@ pub(super) fn install(values: &PropertyValues) -> Result<usize, String> {
     let find: super::PropertyFind = unsafe { std::mem::transmute(find_address) };
     let get: super::PropertyGet = unsafe { std::mem::transmute(get_address) };
     let read: super::PropertyReadCallbackApi = unsafe { std::mem::transmute(read_address) };
-    // v4.9: first open bionic's lazily loaded contexts before snapshotting maps.
+    // First open bionic's lazily loaded contexts before snapshotting maps.
     if unsafe { foreach(warmup, ptr::null_mut()) } != 0 {
         return Err("property area warmup failed".to_string());
     }

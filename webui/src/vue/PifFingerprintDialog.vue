@@ -11,30 +11,30 @@ import {
   MiuixSwitchPreference,
 } from 'miuix-vue'
 import MiuixBottomSheet from './StableBottomSheet.vue'
-import { Info, Refresh, Tune } from 'miuix-vue/icons'
+import { Import, Info, Refresh, Tune } from 'miuix-vue/icons'
 import { afterPaint } from '../app_list/app_list'
 import { Cli, type PifDevice, type PifFingerprintState } from '../cli'
 import { i18n } from '../i18n'
 import { isDev } from '../utils/dev'
 
 type LoadStatus = 'loading' | 'ready' | 'error'
-const RANDOM_SELECTION = '__random__'
 const preview = isDev()
+const MAX_PIF_IMPORT_BYTES = 64 * 1024
 const previewDevices = [
-  { model: 'Pixel 6a', product: 'bluejay_beta', sdk: 32 },
+  { model: 'Pixel 7', product: 'panther_beta', sdk: 33 },
   { model: 'Pixel 9 Pro', product: 'caiman_beta', sdk: 34 },
   { model: 'Pixel 11 Pro XL', product: 'kodiak_beta', sdk: 37 },
 ]
 let previewState: PifFingerprintState = {
   enabled: true,
-  model: 'Pixel 6a',
-  product: 'bluejay_beta',
-  fingerprint: 'google/bluejay_beta/bluejay:CANARY/ZP11.260918.007/16484274:user/release-keys',
-  security_patch: '2026-10-05',
-  device_initial_sdk_int: 32,
+  model: 'Pixel 7',
+  product: 'panther_beta',
+  fingerprint: 'google/panther_beta/panther:CANARY/ZP11.261120.006/17159518:user/release-keys',
+  security_patch: '2026-12-05',
+  device_initial_sdk_int: 33,
   spoof_build: true,
   spoof_props: true,
-  spoof_vending_build: false,
+  spoof_vending_build: true,
 }
 
 const props = defineProps<{
@@ -59,8 +59,10 @@ const catalogError = ref('')
 const desiredEnabled = ref(false)
 const spoofBuild = ref(true)
 const spoofProps = ref(true)
-const spoofVendingBuild = ref(false)
-const selectedProduct = ref<string | null>(RANDOM_SELECTION)
+const spoofVendingBuild = ref(true)
+const selectedProduct = ref<string | null>(null)
+const selectionDirty = ref(false)
+const importInput = ref<HTMLInputElement | null>(null)
 let loadGeneration = 0
 let catalogRequested = false
 const busy = ref(false)
@@ -74,6 +76,7 @@ function tr(key: string, fallback: string, ...args: unknown[]): string {
 
 const canApply = computed(() => stateStatus.value === 'ready'
   && (!desiredEnabled.value
+    || (currentState.value?.enabled === true && !selectionDirty.value)
     || (catalogStatus.value === 'ready'
       && selectedProduct.value !== null
       && devices.value.length > 0)))
@@ -111,10 +114,25 @@ function isActive(generation: number): boolean {
 
 function reconcileSelection(): void {
   if (stateStatus.value !== 'ready' || catalogStatus.value !== 'ready') return
-  if (selectedProduct.value === RANDOM_SELECTION) return
   if (selectedProduct.value !== null
       && devices.value.some(device => device.product === selectedProduct.value)) return
-  selectedProduct.value = currentState.value?.enabled ? null : RANDOM_SELECTION
+  selectedProduct.value = null
+}
+
+function selectRandomDevice(): void {
+  if (busy.value || devices.value.length === 0) return
+  let index = Math.floor(Math.random() * devices.value.length)
+  if (devices.value.length > 1 && devices.value[index].product === selectedProduct.value) {
+    index = (index + 1 + Math.floor(Math.random() * (devices.value.length - 1)))
+      % devices.value.length
+  }
+  selectedProduct.value = devices.value[index].product
+  selectionDirty.value = true
+}
+
+function selectDevice(product: string): void {
+  selectedProduct.value = product
+  selectionDirty.value = true
 }
 
 function load(): void {
@@ -129,8 +147,9 @@ function load(): void {
   desiredEnabled.value = false
   spoofBuild.value = true
   spoofProps.value = true
-  spoofVendingBuild.value = false
-  selectedProduct.value = RANDOM_SELECTION
+  spoofVendingBuild.value = true
+  selectedProduct.value = null
+  selectionDirty.value = false
   const generation = ++loadGeneration
   void loadState(generation)
 }
@@ -147,8 +166,9 @@ async function loadState(generation: number): Promise<void> {
     desiredEnabled.value = state.enabled
     spoofBuild.value = state.enabled ? state.spoof_build : true
     spoofProps.value = state.enabled ? state.spoof_props : true
-    spoofVendingBuild.value = state.enabled ? state.spoof_vending_build : false
-    selectedProduct.value = state.enabled ? state.product : RANDOM_SELECTION
+    spoofVendingBuild.value = state.enabled ? state.spoof_vending_build : true
+    selectedProduct.value = state.enabled ? state.product : null
+    selectionDirty.value = false
     stateStatus.value = 'ready'
     reconcileSelection()
   } catch (error) {
@@ -190,6 +210,61 @@ function retryCatalog(): void {
   void loadCatalog(loadGeneration)
 }
 
+function chooseImportFile(): void {
+  if (busy.value || importInput.value === null) return
+  importInput.value.value = ''
+  importInput.value.click()
+}
+
+async function importPifFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || busy.value) return
+  busy.value = true
+  try {
+    await afterPaint()
+    if (file.size === 0) throw new Error(tr('pif_import_empty', 'Selected PIF file is empty.'))
+    if (file.size > MAX_PIF_IMPORT_BYTES) {
+      throw new Error(tr('pif_import_too_large', 'Selected PIF file exceeds the 64 KiB limit.'))
+    }
+    const contents = new Uint8Array(await file.arrayBuffer())
+    if (contents.byteLength === 0) {
+      throw new Error(tr('pif_import_empty', 'Selected PIF file is empty.'))
+    }
+    if (contents.byteLength > MAX_PIF_IMPORT_BYTES) {
+      throw new Error(tr('pif_import_too_large', 'Selected PIF file exceeds the 64 KiB limit.'))
+    }
+    if (preview) {
+      emit('notify', tr('pif_preview_import_unavailable', 'PIF file import is available on the device only.'), true)
+      return
+    }
+    const state = await props.cli.importPifFingerprint(
+      contents, spoofBuild.value, spoofProps.value, spoofVendingBuild.value,
+    )
+    currentState.value = state
+    selectedProduct.value = state.product
+    selectionDirty.value = false
+    desiredEnabled.value = true
+    spoofBuild.value = state.spoof_build
+    spoofProps.value = state.spoof_props
+    spoofVendingBuild.value = state.spoof_vending_build
+    emit('notify', tr(
+      'prompt_pif_imported',
+      'PIF fingerprint imported: %s, security patch %s.',
+      state.model,
+      state.security_patch,
+    ))
+    emit('changed')
+    emit('update:modelValue', false)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    emit('notify', tr('prompt_pif_import_error', 'Unable to import PIF fingerprint: %s', detail), true)
+  } finally {
+    busy.value = false
+  }
+}
+
 function requestClose(): boolean {
   if (busy.value) return false
   emit('update:modelValue', false)
@@ -204,17 +279,46 @@ defineExpose({ requestClose, busy })
 async function apply(): Promise<void> {
   if (busy.value || !canApply.value) return
 
+  const optionsOnly = desiredEnabled.value
+    && currentState.value?.enabled === true
+    && !selectionDirty.value
   let device: PifDevice | undefined
-  if (desiredEnabled.value) {
-    device = selectedProduct.value === RANDOM_SELECTION
-      ? devices.value[Math.floor(Math.random() * devices.value.length)]
-      : devices.value.find(item => item.product === selectedProduct.value)
+  if (desiredEnabled.value && !optionsOnly) {
+    device = devices.value.find(item => item.product === selectedProduct.value)
     if (!device) return
   }
 
   busy.value = true
   try {
     await afterPaint()
+    if (optionsOnly) {
+      if (preview) {
+        if (previewState.enabled) {
+          previewState = {
+            ...previewState,
+            spoof_build: spoofBuild.value,
+            spoof_props: spoofProps.value,
+            spoof_vending_build: spoofVendingBuild.value,
+          }
+          currentState.value = previewState
+        }
+        emit('notify', tr('pif_preview_applied', 'Preview updated only; no phone settings were changed.'))
+        return
+      }
+      const state = await props.cli.updatePifFingerprintOptions(
+        spoofBuild.value, spoofProps.value, spoofVendingBuild.value,
+      )
+      currentState.value = state
+      emit('notify', tr(
+        'prompt_pif_options_updated',
+        'PIF spoof options updated: %s, security patch %s.',
+        state.model,
+        state.security_patch,
+      ))
+      emit('changed')
+      emit('update:modelValue', false)
+      return
+    }
     if (preview) {
       const sample = previewDevices.find(item => item.product === device?.product)
       previewState = sample ? {
@@ -320,6 +424,25 @@ async function apply(): Promise<void> {
         />
       </MiuixCard>
 
+      <MiuixCard v-if="desiredEnabled && stateStatus === 'ready'" class="pif-card" press-feedback="none">
+        <MiuixBasicComponent
+          clickable
+          :disabled="busy"
+          :title="tr('pif_import_file', 'Import PIF fingerprint file')"
+          :summary="tr('pif_import_file_desc', 'Choose a .pif.prop or JSON profile; imported values replace the current PIF configuration.')"
+          @click="chooseImportFile"
+        >
+          <template #start><MiuixIcon :icon="Import" :size="23" /></template>
+        </MiuixBasicComponent>
+        <input
+          ref="importInput"
+          class="pif-import-input"
+          type="file"
+          accept=".prop,.json,application/json,text/plain"
+          @change="importPifFile"
+        />
+      </MiuixCard>
+
       <MiuixCard
         v-if="stateStatus === 'ready' && currentState !== null"
         class="pif-card current-config"
@@ -380,10 +503,10 @@ async function apply(): Promise<void> {
         </div>
         <MiuixCard class="pif-card device-list" press-feedback="none">
           <MiuixRadioButtonPreference
-            :model-value="selectedProduct === RANDOM_SELECTION"
+            :model-value="false"
             :title="tr('pif_random_device', 'Random')"
             :disabled="busy"
-            @select="selectedProduct = RANDOM_SELECTION"
+            @select="selectRandomDevice"
           />
           <MiuixRadioButtonPreference
             v-for="device in renderedDevices"
@@ -392,7 +515,7 @@ async function apply(): Promise<void> {
             :title="device.model"
             :summary="device.product"
             :disabled="busy"
-            @select="selectedProduct = device.product"
+            @select="selectDevice(device.product)"
           />
         </MiuixCard>
       </template>
@@ -422,6 +545,10 @@ async function apply(): Promise<void> {
   min-height: min(50vh, 420px);
   gap: 12px;
   padding: 2px 0 max(18px, env(safe-area-inset-bottom));
+}
+
+.pif-import-input {
+  display: none;
 }
 
 .pif-card {

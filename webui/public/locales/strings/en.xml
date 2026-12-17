@@ -77,6 +77,14 @@
     <string name="pif_choose_device">Choose a Pixel device</string>
     <string name="pif_random_device">Random</string>
     <string name="pif_refresh_devices">Refresh list</string>
+    <string name="pif_import_file">Import PIF fingerprint file</string>
+    <string name="pif_import_file_desc">Choose a .pif.prop or JSON profile; imported values replace the current PIF configuration.</string>
+    <string name="pif_import_empty">Selected PIF file is empty.</string>
+    <string name="pif_import_too_large">Selected PIF file exceeds the 64 KiB limit.</string>
+    <string name="pif_preview_import_unavailable">PIF file import is available on the device only.</string>
+    <string name="prompt_pif_imported">PIF fingerprint imported: %1$s · security patch %2$s.</string>
+    <string name="prompt_pif_options_updated">PIF spoof options updated: %1$s · security patch %2$s.</string>
+    <string name="prompt_pif_import_error">Failed to import PIF fingerprint: %s</string>
     <string name="pif_preview_apply">Preview changes</string>
     <string name="pif_preview_applied">Preview updated only; no phone settings were changed.</string>
     <string name="pif_applying">Applying…</string>

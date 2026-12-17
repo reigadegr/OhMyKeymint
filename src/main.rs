@@ -156,6 +156,7 @@ fn prepare_android_storage() {
         root_path!("config.toml.bak"),
         root_path!("keybox.xml"),
         root_path!("data/google_attestation_status.json"),
+        root_path!("keybox_strongbox.xml"),
         root_path!("crash_count"),
         root_path!("logs/keymint.log"),
         root_path!("logs/keymint.log.1"),
@@ -756,6 +757,29 @@ fn handle_webui_security_bulletin_command() -> Option<Result<String, String>> {
     )
 }
 
+fn decode_webui_pif_import_payload(payload: &str) -> Result<Vec<u8>, String> {
+    if payload.is_empty() {
+        return Err("--webui-import-pif-fingerprint requires a base64 payload".to_string());
+    }
+    let max_encoded_bytes = pif_common::MAX_IMPORT_BYTES.div_ceil(3) * 4;
+    if payload.len() > max_encoded_bytes {
+        return Err(format!(
+            "PIF import payload exceeds the {} byte limit",
+            pif_common::MAX_IMPORT_BYTES
+        ));
+    }
+    let contents = BASE64_STANDARD
+        .decode(payload.as_bytes())
+        .map_err(|error| format!("invalid PIF import payload encoding: {error}"))?;
+    if contents.is_empty() {
+        return Err("PIF import is empty".to_string());
+    }
+    if contents.len() > pif_common::MAX_IMPORT_BYTES {
+        return Err(format!("PIF import exceeds the {} byte limit", pif_common::MAX_IMPORT_BYTES));
+    }
+    Ok(contents)
+}
+
 fn handle_webui_pif_command() -> Option<Result<String, String>> {
     let mut args = std::env::args();
     let _program = args.next();
@@ -788,9 +812,9 @@ fn handle_webui_pif_command() -> Option<Result<String, String>> {
             };
             let options: Vec<String> = args.collect();
             let (spoof_build, spoof_props, spoof_vending_build) = match options.as_slice() {
-                [] => (true, true, false),
+                [] => (true, true, true),
                 [build, props] if matches!(build.as_str(), "0" | "1")
-                    && matches!(props.as_str(), "0" | "1") => (build == "1", props == "1", false),
+                    && matches!(props.as_str(), "0" | "1") => (build == "1", props == "1", true),
                 [build, props, vending] if matches!(build.as_str(), "0" | "1")
                     && matches!(props.as_str(), "0" | "1")
                     && matches!(vending.as_str(), "0" | "1") => (build == "1", props == "1", vending == "1"),
@@ -802,6 +826,69 @@ fn handle_webui_pif_command() -> Option<Result<String, String>> {
             Some(
                 pif_spoof::apply_fingerprint(
                     &product,
+                    spoof_build,
+                    spoof_props,
+                    spoof_vending_build,
+                )
+                .map_err(|error| format!("{error:#}")),
+            )
+        }
+        "--webui-update-pif-options" => {
+            let options: Vec<String> = args.collect();
+            let (spoof_build, spoof_props, spoof_vending_build) = match options.as_slice() {
+                [build, props, vending]
+                    if matches!(build.as_str(), "0" | "1")
+                        && matches!(props.as_str(), "0" | "1")
+                        && matches!(vending.as_str(), "0" | "1") =>
+                {
+                    (build == "1", props == "1", vending == "1")
+                }
+                _ => {
+                    return Some(Err(
+                        "--webui-update-pif-options requires spoofBuild spoofProps spoofVendingBuild flags (0 or 1)"
+                            .to_string(),
+                    ))
+                }
+            };
+            prepare_android_storage();
+            Some(
+                pif_spoof::update_options(spoof_build, spoof_props, spoof_vending_build)
+                    .map_err(|error| format!("{error:#}")),
+            )
+        }
+        "--webui-import-pif-fingerprint" => {
+            let payload =
+                match args.next() {
+                    Some(payload) => payload,
+                    None => return Some(Err(
+                        "--webui-import-pif-fingerprint requires a base64 profile and three flags"
+                            .to_string(),
+                    )),
+                };
+            let options: Vec<String> = args.collect();
+            let (spoof_build, spoof_props, spoof_vending_build) = match options.as_slice() {
+                [build, props, vending]
+                    if matches!(build.as_str(), "0" | "1")
+                        && matches!(props.as_str(), "0" | "1")
+                        && matches!(vending.as_str(), "0" | "1") =>
+                {
+                    (build == "1", props == "1", vending == "1")
+                }
+                _ => {
+                    return Some(Err(
+                        "--webui-import-pif-fingerprint accepts a base64 profile and spoofBuild spoofProps spoofVendingBuild flags (0 or 1)"
+                            .to_string(),
+                    ))
+                }
+            };
+            let contents = match decode_webui_pif_import_payload(&payload) {
+                Ok(contents) => contents,
+                Err(error) => return Some(Err(error)),
+            };
+            prepare_android_storage();
+            Some(
+                pif_spoof::import_fingerprint(
+                    &contents,
                     spoof_build,
                     spoof_props,
                     spoof_vending_build,
@@ -1295,5 +1382,15 @@ mod tests {
     fn webui_keybox_payload_rejects_too_many_chunks() {
         let chunks = vec!["YQ==".to_string(); WEBUI_KEYBOX_MAX_CHUNKS + 1];
         assert!(decode_webui_keybox_payload(chunks).is_err());
+    }
+
+    #[test]
+    fn webui_pif_import_payload_decodes_and_enforces_limits() {
+        assert_eq!(decode_webui_pif_import_payload("YWJj").unwrap(), b"abc");
+        assert!(decode_webui_pif_import_payload("").is_err());
+        assert!(decode_webui_pif_import_payload("not-base64").is_err());
+        let oversized = "A".repeat(pif_common::MAX_IMPORT_BYTES + 1);
+        let encoded = BASE64_STANDARD.encode(oversized.as_bytes());
+        assert!(decode_webui_pif_import_payload(&encoded).is_err());
     }
 }

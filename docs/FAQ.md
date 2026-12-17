@@ -91,6 +91,7 @@ configuration change, privately back up:
 - `/data/misc/keystore/omk/config.toml`
 - `/data/misc/keystore/omk/injector.toml`
 - `/data/misc/keystore/omk/keybox.xml`
+- `/data/misc/keystore/omk/keybox_strongbox.xml`, if present
 - `/data/misc/keystore/omk/data/`
 
 Treat the backup like a password. It can contain private keys and device
@@ -334,29 +335,34 @@ is preserved, defaulting to `32` when absent. The Build path writes it to
 for `ro.product.first_api_level`. The running `Build.VERSION.SDK_INT` is not
 changed, and other API-level properties are not broadly rewritten.
 
-The independent **Spoof Build (Play Store)** option defaults to off. When enabled,
+The independent **Spoof Build (Play Store)** option defaults to on for newly
+created profiles. When enabled,
 it changes all 12 profile string fields in `com.android.vending` and its named
 `:...` children: manufacturer, model, fingerprint, brand, product, device,
 release, build ID, incremental version, type, tags, and security patch. It does
 not change their launch SDK, running SDK, or native properties, even when either
 GMS option is enabled. This option does not require either GMS option to be
-enabled, and all three can be enabled together. Configurations without the
-option keep it disabled.
+enabled, and all three can be enabled together. Existing configurations that
+omit the option keep it disabled.
 The helper ends both
 process families after a successful change so a new
 process can read the file. This action does not change global system
 properties, OMK's attested device identity, or the security-patch
 synchronization setting.
+When the device selection has not changed, WebUI Apply updates only the three
+switch values and preserves the current fingerprint, including an imported
+profile; selecting a device or Random fetches that product's upstream profile.
 Installing or updating OMK's Zygisk payload, or enabling Zygisk Next for the
 first time, still requires a device reboot. Turning the WebUI switch off
 removes the profile and refreshes the same process families so their next
 instances return to the device's original values.
 
-The PIF fingerprint integration uses the live `bot` feed. It does not install
-the separate PlayIntegrityFix module or
-provide its provider/signature spoofing. Desktop browser previews use labelled
-sample data and do not apply settings to a phone. A saved profile or successful
-property hook does not establish a passing Play Integrity verdict.
+The PIF fingerprint integration uses the live `bot` feed and can also import
+a local `.pif.prop` or JSON profile from the WebUI file picker. It does not
+install the separate PlayIntegrityFix module or provide its provider/signature
+spoofing. Desktop browser previews use labelled sample data and do not apply
+settings to a phone. A saved profile or successful property hook does not
+establish a passing Play Integrity verdict.
 
 A general Play Integrity checker application is not one of the target
 processes. Its own `Build.FINGERPRINT` display can therefore remain the device
@@ -426,10 +432,14 @@ into key data, invisible characters, or other extra content.
 A file working in another module does not prove that it is valid. Some other
 tools accept damaged or incomplete XML that OMK correctly rejects.
 
-### How should I replace `keybox.xml`?
+### How should I replace a keybox?
 
-In the WebUI, choose **Change Keybox**. Android's system document picker opens
-directly so you can select the file with the default file manager or another
+TEE uses `/data/misc/keystore/omk/keybox.xml`. To provide a separate keybox for
+StrongBox, use `/data/misc/keystore/omk/keybox_strongbox.xml`. StrongBox follows
+the current TEE keybox whenever the optional file is absent.
+
+To replace the main TEE file in the WebUI, choose **Change Keybox**. Android's
+system document picker opens directly so you can select the file with the default file manager or another
 installed storage app such as MT Manager. The picker requests all MIME types
 because providers may label XML as `text/plain` or `application/octet-stream`;
 the WebUI still requires an `.xml` filename. If the system picker cannot be

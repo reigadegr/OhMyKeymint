@@ -21,9 +21,31 @@ add_library(dobby STATIC IMPORTED)
 set_target_properties(dobby PROPERTIES
     IMPORTED_LOCATION "${OMK_DOBBY}/prefab/modules/dobby/libs/android.${ANDROID_ABI}/libdobby.a"
     INTERFACE_INCLUDE_DIRECTORIES "${OMK_DOBBY}/prefab/modules/dobby/include")
+add_library(xz_embedded STATIC
+    "${OMK_XZ}/linux/lib/xz/xz_crc32.c"
+    "${OMK_XZ}/linux/lib/xz/xz_crc64.c"
+    "${OMK_XZ}/linux/lib/xz/xz_sha256.c"
+    "${OMK_XZ}/linux/lib/xz/xz_dec_stream.c"
+    "${OMK_XZ}/linux/lib/xz/xz_dec_lzma2.c"
+    "${OMK_XZ}/linux/lib/xz/xz_dec_bcj.c")
+target_include_directories(xz_embedded PUBLIC
+    "${OMK_XZ}/userspace"
+    "${OMK_XZ}/linux/include/linux")
+target_compile_definitions(xz_embedded
+    PUBLIC
+        XZ_USE_CRC64
+    PRIVATE
+        XZ_USE_SHA256
+        XZ_DEC_ANY_CHECK
+        XZ_DEC_ARM64
+        XZ_DEC_ARM
+        XZ_DEC_ARMTHUMB
+        XZ_DEC_X86)
+target_compile_options(xz_embedded PRIVATE -fvisibility=hidden)
+
 add_library(omk_engineer SHARED bridge.cpp)
 target_include_directories(omk_engineer PRIVATE "${OMK_GENERATED}")
-target_link_libraries(omk_engineer PRIVATE lsplant_static dobby cxx::cxx c++abi dl log)
+target_link_libraries(omk_engineer PRIVATE lsplant_static dobby xz_embedded cxx::cxx c++abi dl log)
 target_compile_options(omk_engineer PRIVATE -fvisibility=hidden -Wall -Wextra -Werror)
 target_link_options(omk_engineer PRIVATE -Wl,-z,max-page-size=16384)
 add_custom_command(TARGET omk_engineer POST_BUILD

@@ -8,7 +8,15 @@ unsound = "all"
 unmaintained = "all"
 yanked = "deny"
 maximum-db-staleness = "P7D"
-ignore = []
+ignore = [
+    # chrono is pulled in by log4rs and has no maintained replacement path yet.
+    # Track a log4rs release that drops chrono before removing this entry.
+    "RUSTSEC-2026-0543",
+    # Affects only the AVX-512 backend. OMK targets aarch64 Android (NEON) and
+    # never enables that backend. Removal requires ed25519-dalek 3.x, which is
+    # the tracked upgrade path for curve25519-dalek 5.x.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 confidence-threshold = 0.93

@@ -1,11 +1,12 @@
 #[cfg(unix)]
 pub mod soter;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 pub const MAX_CATALOG_BYTES: usize = 64 * 1024;
+pub const MAX_IMPORT_BYTES: usize = 64 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 64;
 pub const MAX_PROP_BYTES: usize = 4 * 1024;
 pub const MAX_PROFILE_BYTES: usize = 4 * 1024;
@@ -56,6 +57,13 @@ fn is_enabled(value: &bool) -> bool {
 
 fn is_disabled(value: &bool) -> bool {
     !*value
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PifImportDefaults {
+    pub spoof_build: bool,
+    pub spoof_props: bool,
+    pub spoof_vending_build: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +134,122 @@ impl PifProfile {
             device_initial_sdk_int: source.device_initial_sdk_int,
             spoof_build: true,
             spoof_props: true,
-            spoof_vending_build: false,
+            spoof_vending_build: true,
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn from_import(contents: &[u8], defaults: PifImportDefaults) -> Result<Self, String> {
+        if contents.len() > MAX_IMPORT_BYTES {
+            return Err("PIF import exceeds the 64 KiB limit".to_string());
+        }
+        if contents.is_empty() {
+            return Err("PIF import is empty".to_string());
+        }
+        let text = std::str::from_utf8(contents)
+            .map_err(|error| format!("PIF import is not UTF-8: {error}"))?;
+        if text.contains('\0') {
+            return Err("PIF import contains NUL".to_string());
+        }
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+        if text.is_empty() {
+            return Err("PIF import is empty".to_string());
+        }
+
+        let values = if text.starts_with('{') || text.starts_with('[') {
+            parse_import_json(text)?
+        } else {
+            parse_import_prop(text)?
+        };
+        let fingerprint = required_import_value(&values, "FINGERPRINT")?;
+        let model = required_import_value(&values, "MODEL")?;
+        let manufacturer = required_import_value(&values, "MANUFACTURER")?;
+        let security_patch = required_import_value(&values, "SECURITY_PATCH")?;
+        let parts = parse_fingerprint(fingerprint)?;
+
+        for (key, expected) in [
+            ("BRAND", parts.brand),
+            ("PRODUCT", parts.product),
+            ("DEVICE", parts.device),
+            ("RELEASE", parts.release),
+            ("ID", parts.id),
+            ("INCREMENTAL", parts.incremental),
+            ("TYPE", parts.build_type),
+            ("TAGS", parts.tags),
+        ] {
+            if let Some(actual) = values.get(key) {
+                if actual != expected {
+                    return Err(format!("imported {key} does not match FINGERPRINT"));
+                }
+            }
+        }
+
+        for (key, expected) in [
+            ("ro.build.fingerprint", fingerprint),
+            ("ro.build.id", parts.id),
+            ("ro.product.device", parts.device),
+            ("ro.product.name", parts.product),
+            ("ro.build.version.security_patch", security_patch),
+        ] {
+            if let Some(actual) = values.get(key) {
+                if actual != expected {
+                    return Err(format!("imported {key} does not match the Build fields"));
+                }
+            }
+        }
+
+        let mut device_initial_sdk_int = import_optional_sdk(&values, "DEVICE_INITIAL_SDK_INT")?;
+        let property_sdk = import_optional_sdk(&values, "ro.product.first_api_level")?;
+        match (device_initial_sdk_int, property_sdk) {
+            (Some(field), Some(property)) if field != property => {
+                return Err(
+                    "imported ro.product.first_api_level does not match DEVICE_INITIAL_SDK_INT"
+                        .to_string(),
+                )
+            }
+            (None, Some(property)) => device_initial_sdk_int = Some(property),
+            _ => {}
+        }
+
+        let mut spoof_build = defaults.spoof_build;
+        let mut spoof_props = defaults.spoof_props;
+        let mut spoof_vending_build = defaults.spoof_vending_build;
+        if let Some(value) = values.get("spoofBuild") {
+            spoof_build = parse_import_bool("spoofBuild", value)?;
+        }
+        if let Some(value) = values.get("spoofProps") {
+            spoof_props = parse_import_bool("spoofProps", value)?;
+        }
+        if let Some(value) = values.get("spoofVendingBuild") {
+            spoof_vending_build = parse_import_bool("spoofVendingBuild", value)?;
+        }
+        for key in ["spoofProvider", "spoofSignature", "spoofVendingSdk", "spoofVendingFinger"] {
+            if let Some(value) = values.get(key) {
+                if parse_import_bool(key, value)? {
+                    return Err(format!("imported setting {key}=true is not supported"));
+                }
+            }
+        }
+
+        let profile = Self {
+            version: PROFILE_VERSION,
+            model: model.to_string(),
+            product: parts.product.to_string(),
+            manufacturer: manufacturer.to_string(),
+            fingerprint: fingerprint.to_string(),
+            brand: parts.brand.to_string(),
+            device: parts.device.to_string(),
+            release: parts.release.to_string(),
+            id: parts.id.to_string(),
+            incremental: parts.incremental.to_string(),
+            build_type: parts.build_type.to_string(),
+            tags: parts.tags.to_string(),
+            security_patch: security_patch.to_string(),
+            device_initial_sdk_int,
+            spoof_build,
+            spoof_props,
+            spoof_vending_build,
         };
         profile.validate()?;
         Ok(profile)
@@ -262,6 +385,132 @@ pub fn validate_product(value: &str) -> Result<(), String> {
         return Err("product contains an unsupported character".to_string());
     }
     Ok(())
+}
+
+fn parse_import_json(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("invalid PIF import JSON: {error}"))?;
+    let object =
+        value.as_object().ok_or_else(|| "PIF import JSON must be an object".to_string())?;
+    let mut values = BTreeMap::new();
+    for (key, value) in object {
+        if key == "version" {
+            continue;
+        }
+        let Some(scalar) = import_json_scalar(key, value)? else {
+            continue;
+        };
+        insert_import_value(&mut values, key, &scalar)?;
+    }
+    if values.is_empty() {
+        return Err("PIF import JSON contains no usable fields".to_string());
+    }
+    Ok(values)
+}
+
+fn import_json_scalar(key: &str, value: &serde_json::Value) -> Result<Option<String>, String> {
+    match value {
+        serde_json::Value::String(value) => Ok(Some(value.clone())),
+        serde_json::Value::Number(value) => Ok(Some(value.to_string())),
+        serde_json::Value::Bool(value) => Ok(Some(value.to_string())),
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            Err(format!("PIF import field {key} must be a scalar value"))
+        }
+    }
+}
+
+fn parse_import_prop(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut values = BTreeMap::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.split_once('#').map_or(raw_line, |(before, _)| before).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("PIF import line {} has no '='", index + 1))?;
+        insert_import_value(&mut values, key.trim(), value.trim())?;
+    }
+    if values.is_empty() {
+        return Err("PIF import contains no usable fields".to_string());
+    }
+    Ok(values)
+}
+
+fn insert_import_value(
+    values: &mut BTreeMap<String, String>,
+    raw_key: &str,
+    value: &str,
+) -> Result<(), String> {
+    let key = normalize_import_key(raw_key);
+    if key.is_empty() {
+        return Err("PIF import contains an empty key".to_string());
+    }
+    if values.insert(key.clone(), value.to_string()).is_some() {
+        return Err(format!("PIF import contains duplicate key {key}"));
+    }
+    Ok(())
+}
+
+fn normalize_import_key(key: &str) -> String {
+    match key {
+        "manufacturer" => "MANUFACTURER",
+        "model" => "MODEL",
+        "fingerprint" => "FINGERPRINT",
+        "brand" => "BRAND",
+        "product" => "PRODUCT",
+        "device" => "DEVICE",
+        "release" => "RELEASE",
+        "id" => "ID",
+        "incremental" => "INCREMENTAL",
+        "type" | "build_type" => "TYPE",
+        "tags" => "TAGS",
+        "security_patch" => "SECURITY_PATCH",
+        "device_initial_sdk_int" => "DEVICE_INITIAL_SDK_INT",
+        "spoof_build" => "spoofBuild",
+        "spoof_props" => "spoofProps",
+        "spoof_vending_build" => "spoofVendingBuild",
+        other => other,
+    }
+    .to_string()
+}
+
+fn required_import_value<'a>(
+    values: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Result<&'a str, String> {
+    values
+        .get(key)
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("PIF import lacks {key}"))
+}
+
+fn import_optional_sdk(
+    values: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<i32>, String> {
+    let Some(value) = values.get(key) else {
+        return Ok(None);
+    };
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("{key} must be a positive 32-bit integer"));
+    }
+    match value.parse::<i32>() {
+        Ok(sdk) if sdk > 0 => Ok(Some(sdk)),
+        _ => Err(format!("{key} must be a positive 32-bit integer")),
+    }
+}
+
+fn parse_import_bool(key: &str, value: &str) -> Result<bool, String> {
+    if value == "1" || value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value == "0" || value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(format!("{key} must be 0, 1, true, or false"))
+    }
 }
 
 fn parse_source_profile(contents: &[u8]) -> Result<SourceProfile, String> {
@@ -527,6 +776,7 @@ mod tests {
     #[test]
     fn legacy_profiles_remain_canonical_and_default_to_enabled_paths() {
         let mut legacy = PifProfile::from_source(&selected(), PROP.as_bytes()).unwrap();
+        legacy.spoof_vending_build = false;
         legacy.version = 1;
         let json = legacy.to_canonical_json().unwrap();
         assert!(!json.contains("device_initial_sdk_int"));
@@ -565,7 +815,8 @@ mod tests {
 
     #[test]
     fn profiles_without_store_option_remain_canonical_and_default_to_off() {
-        let profile = PifProfile::from_source(&selected(), PROP.as_bytes()).unwrap();
+        let mut profile = PifProfile::from_source(&selected(), PROP.as_bytes()).unwrap();
+        profile.spoof_vending_build = false;
         let json = profile.to_canonical_json().unwrap();
         assert!(!json.contains("spoof_vending_build"));
         let loaded = PifProfile::from_json(json.as_bytes()).unwrap();
@@ -693,5 +944,166 @@ mod tests {
         let oversized = "A".repeat(MAX_VALUE_BYTES + 1);
         let malformed = PROP.replace("Pixel 6", &oversized);
         assert!(PifProfile::from_source(&selected(), malformed.as_bytes()).is_err());
+    }
+
+    const IMPORT_PROP: &str = r#"# Build Fields
+MANUFACTURER=Google
+MODEL=Pixel 8 Pro
+FINGERPRINT=google/husky_beta/husky:17/DP11.261109.008.A1/17161117:user/release-keys
+BRAND=google
+PRODUCT=husky_beta
+DEVICE=husky
+RELEASE=17
+ID=DP11.261109.008.A1
+INCREMENTAL=17161117
+TYPE=user
+TAGS=release-keys
+SECURITY_PATCH=2026-11-05
+DEVICE_INITIAL_SDK_INT=34
+
+# System Properties
+ro.build.fingerprint=google/husky_beta/husky:17/DP11.261109.008.A1/17161117:user/release-keys
+ro.build.id=DP11.261109.008.A1
+ro.product.device=husky
+ro.product.name=husky_beta
+ro.build.version.security_patch=2026-11-05
+ro.board.first_api_level=32
+ro.product.first_api_level=34
+
+# Advanced Settings
+spoofSignature=0
+spoofBuild=1
+spoofProps=1
+spoofProvider=0
+spoofVendingSdk=0
+spoofVendingFinger=0
+verboseLogs=3
+"#;
+
+    fn import_defaults() -> PifImportDefaults {
+        PifImportDefaults { spoof_build: true, spoof_props: true, spoof_vending_build: true }
+    }
+
+    #[test]
+    fn imports_reference_pif_prop_with_system_and_advanced_sections() {
+        let profile = PifProfile::from_import(IMPORT_PROP.as_bytes(), import_defaults()).unwrap();
+        assert_eq!(profile.model, "Pixel 8 Pro");
+        assert_eq!(profile.product, "husky_beta");
+        assert_eq!(
+            profile.fingerprint,
+            "google/husky_beta/husky:17/DP11.261109.008.A1/17161117:user/release-keys"
+        );
+        assert_eq!(profile.release, "17");
+        assert_eq!(profile.id, "DP11.261109.008.A1");
+        assert_eq!(profile.incremental, "17161117");
+        assert_eq!(profile.security_patch, "2026-11-05");
+        assert_eq!(profile.device_initial_sdk_int, Some(34));
+        assert!(profile.spoof_build && profile.spoof_props && profile.spoof_vending_build);
+        let canonical = profile.to_canonical_json().unwrap();
+        assert_eq!(PifProfile::from_json(canonical.as_bytes()).unwrap(), profile);
+    }
+
+    #[test]
+    fn imports_json_build_fields_and_file_overrides() {
+        let json = r#"{
+            "MANUFACTURER": "Google",
+            "MODEL": "Pixel 8 Pro",
+            "FINGERPRINT": "google/husky_beta/husky:17/DP11.261109.008.A1/17161117:user/release-keys",
+            "BRAND": "google",
+            "PRODUCT": "husky_beta",
+            "DEVICE": "husky",
+            "RELEASE": "17",
+            "ID": "DP11.261109.008.A1",
+            "INCREMENTAL": "17161117",
+            "TYPE": "user",
+            "TAGS": "release-keys",
+            "SECURITY_PATCH": "2026-11-05",
+            "DEVICE_INITIAL_SDK_INT": 34,
+            "ro.build.fingerprint": "google/husky_beta/husky:17/DP11.261109.008.A1/17161117:user/release-keys",
+            "ro.product.first_api_level": 34,
+            "spoofBuild": false,
+            "spoofProps": true,
+            "spoofVendingBuild": true,
+            "spoofProvider": false
+        }"#;
+        let defaults =
+            PifImportDefaults { spoof_build: true, spoof_props: false, spoof_vending_build: false };
+        let profile = PifProfile::from_import(json.as_bytes(), defaults).unwrap();
+        assert_eq!(profile.device_initial_sdk_int, Some(34));
+        assert!(!profile.spoof_build);
+        assert!(profile.spoof_props);
+        assert!(profile.spoof_vending_build);
+    }
+
+    #[test]
+    fn imports_minimal_json_and_derives_sdk_from_property() {
+        let json = r#"{
+            "manufacturer": "Google",
+            "model": "Pixel 8 Pro",
+            "fingerprint": "google/husky_beta/husky:17/DP11.261109.008.A1/17161117:user/release-keys",
+            "security_patch": "2026-11-05",
+            "ro.product.first_api_level": 35,
+            "spoof_build": false,
+            "spoof_props": false,
+            "spoof_vending_build": true
+        }"#;
+        let profile = PifProfile::from_import(json.as_bytes(), import_defaults()).unwrap();
+        assert_eq!(profile.device_initial_sdk_int, Some(35));
+        assert!(!profile.spoof_build && !profile.spoof_props && profile.spoof_vending_build);
+    }
+
+    #[test]
+    fn import_defaults_apply_when_flags_are_absent() {
+        let defaults =
+            PifImportDefaults { spoof_build: false, spoof_props: true, spoof_vending_build: true };
+        let source = IMPORT_PROP.replace("spoofBuild=1\n", "").replace("spoofProps=1\n", "");
+        let profile = PifProfile::from_import(source.as_bytes(), defaults).unwrap();
+        assert!(!profile.spoof_build);
+        assert!(profile.spoof_props);
+        assert!(profile.spoof_vending_build);
+    }
+
+    #[test]
+    fn import_tolerates_bom_comments_and_crlf() {
+        let content = format!("\u{feff}{}", IMPORT_PROP.replace('\n', "\r\n"));
+        let profile = PifProfile::from_import(content.as_bytes(), import_defaults()).unwrap();
+        assert_eq!(profile.model, "Pixel 8 Pro");
+    }
+
+    #[test]
+    fn import_rejects_mismatched_and_unsupported_fields() {
+        for malformed in [
+            IMPORT_PROP.replace("PRODUCT=husky_beta", "PRODUCT=panther_beta"),
+            IMPORT_PROP.replace("ro.product.name=husky_beta", "ro.product.name=panther_beta"),
+            IMPORT_PROP.replace("ro.product.first_api_level=34", "ro.product.first_api_level=33"),
+            IMPORT_PROP.replace("spoofProvider=0", "spoofProvider=1"),
+            IMPORT_PROP.replace("spoofVendingSdk=0", "spoofVendingSdk=1"),
+            IMPORT_PROP.replace("spoofSignature=0", "spoofSignature=1"),
+            IMPORT_PROP.replace("spoofVendingFinger=0", "spoofVendingFinger=1"),
+        ] {
+            assert!(PifProfile::from_import(malformed.as_bytes(), import_defaults()).is_err());
+        }
+        let missing_patch = IMPORT_PROP.replace("SECURITY_PATCH=2026-11-05\n", "");
+        assert!(PifProfile::from_import(missing_patch.as_bytes(), import_defaults()).is_err());
+    }
+
+    #[test]
+    fn import_rejects_malformed_and_oversized_content() {
+        for malformed in [
+            String::new(),
+            "not an assignment".to_string(),
+            IMPORT_PROP.replace("spoofBuild=1", "spoofBuild=2"),
+            format!("{IMPORT_PROP}MODEL=Pixel 8 Pro\n"),
+            "[1,2,3]".to_string(),
+            r#"{"MODEL":{"nested":true}}"#.to_string(),
+            "MODEL=Pixel 8 Pro\nSECURITY_PATCH=2026-13-05\nFINGERPRINT=google/husky_beta/husky:17/DP11.261109.008.A1/17161117:user/release-keys\nMANUFACTURER=Google\n".to_string(),
+        ] {
+            assert!(PifProfile::from_import(malformed.as_bytes(), import_defaults()).is_err());
+        }
+        assert!(
+            PifProfile::from_import(&vec![b' '; MAX_IMPORT_BYTES + 1], import_defaults()).is_err()
+        );
+        assert!(PifProfile::from_import(b"MODEL=Pixel 8 Pro\0", import_defaults()).is_err());
+        assert!(PifProfile::from_import(&[0xff, 0xfe], import_defaults()).is_err());
     }
 }

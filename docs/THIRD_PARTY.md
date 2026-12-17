@@ -1,5 +1,16 @@
 # Third-Party Software
 
+## OhMyKeymint StrongBox keybox support
+
+The independent StrongBox keybox loader, per-security-level attestation identity
+management, database migration, and presence-aware file watching incorporate
+code from [qwq233/OhMyKeymint](https://github.com/qwq233/OhMyKeymint) at commit
+[`24f0c8cbbf442b01986fe9dc4b5178db30f0e89a`](https://github.com/qwq233/OhMyKeymint/commit/24f0c8cbbf442b01986fe9dc4b5178db30f0e89a).
+That code is copyright James Clef and is subject to the General License
+Agreement version 4 or later and the Oh My Keymint License, both retained in
+[`LICENSE.md`](../LICENSE.md) and [`LICENSE-2`](../LICENSE-2). Separately marked
+AOSP code retains its Apache License 2.0 notices.
+
 ## miuix-vue WebUI components
 
 The embedded WebUI is built with the Vue 3 components from
@@ -55,8 +66,8 @@ Pixel model names and PIF profile values are downloaded at runtime from the
 `bot` branch of
 [KOWX712/PlayIntegrityFix](https://github.com/KOWX712/PlayIntegrityFix). The
 feed format, launch-SDK contract, and native property-area behavior follow
-[`v4.9-inject-s`](https://github.com/KOWX712/PlayIntegrityFix/releases/tag/v4.9-inject-s),
-commit [`9ad24d23ccbb24ff5acde6d77905dee9711b14ca`](https://github.com/KOWX712/PlayIntegrityFix/commit/9ad24d23ccbb24ff5acde6d77905dee9711b14ca).
+[`v4.10-inject-s`](https://github.com/KOWX712/PlayIntegrityFix/releases/tag/v4.10-inject-s),
+commit [`fe32d5ba4df3eb57f88b9af43aa0036f7888c33d`](https://github.com/KOWX712/PlayIntegrityFix/commit/fe32d5ba4df3eb57f88b9af43aa0036f7888c33d).
 That project is licensed under GPL-3.0. CustomMyKeymint does not copy or execute
 its WebUI or Autopif implementation; it independently validates the generated
 `device_list.json` and `device_prop/*.prop` data protocol before rendering the
@@ -64,15 +75,16 @@ OMK PIF profile. Its Rust process-private property-area implementation adapts
 the behavior of upstream `zygisk/src/main/cpp/property_virtualizer.cpp`, including
 lazy-area warmup, inline-value handling, and rollback. This third-party-derived
 portion remains subject to GPL-3.0. No upstream C++ library, DEX provider, or
-signature-spoofing payload is bundled. OMK retains its own validated hook fallback
-and does not apply upstream ADB/USB property overrides.
+signature-spoofing payload is bundled; OMK also does not implement upstream's
+script-only mode or its runtime module-description reporting. OMK retains its own
+validated hook fallback and does not apply upstream ADB/USB property overrides.
 
 The Java launch-SDK field type was checked against the configuration and Java
 field contracts in
 [osm0sis/PlayIntegrityFork](https://github.com/osm0sis/PlayIntegrityFork/tree/bfad5ecb068dd8ba84af7ea6b48b8c50dbc34441),
 commit `bfad5ecb068dd8ba84af7ea6b48b8c50dbc34441` (GPL-3.0). OMK implements
 the integer field update in its existing Rust/JNI payload without copying Fork
-code. The independent Play Store Build option follows KOWX712 `v4.9-inject-s`'s
+code. The independent Play Store Build option follows KOWX712 `v4.10-inject-s`'s
 `spoofVendingBuild` contract: it applies the complete profile string field set,
 not just the fingerprint, and does not change either SDK integer or native
 properties. No provider, signature, or Play Store SDK spoofing implementation
@@ -177,7 +189,10 @@ The optional app-local Java status bridge uses LSPlant (LGPL-3.0-or-later),
 revision 06bd3412d639d6b0d76fe6c7388066fe44e8963d, and its pinned DexBuilder
 and parallel-hashmap sources. The native inline backend is the upstream
 LSPlant test dependency io.github.vvb2060.ndk:dobby:1.2 (Apache-2.0), with
-org.lsposed.libcxx:libcxx:30.0.16248370 (Apache-2.0 WITH LLVM-exception).
+org.lsposed.libcxx:libcxx:30.0.16248370 (Apache-2.0 WITH LLVM-exception), and
+tukaani-project/xz-embedded (0BSD, revision
+52f2742ffcc8e19ad8fed94c03b8b16337b28bd0) for `.gnu_debugdata` mini-debuginfo
+decompression when resolving internal ART symbols.
 scripts/build_engineer_bridge.py pins source revisions and archive SHA-256
 digests. Dependencies are cached under target and are never fetched on-device.
 The generated callback and C++ glue only replace the selected engineering

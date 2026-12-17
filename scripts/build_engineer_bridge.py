@@ -19,6 +19,7 @@ SOURCES = {
     "dexbuilder": ("LSPosed/DexBuilder", "ac7fb2230954ee311808bad469b0db501f31bfb8", "23fdcd5e92acb74b4d0b1b77554c93077ec7255538d852124c9b794d88284efc"),
     "phmap": ("greg7mdp/parallel-hashmap", "0cd57d29a959256ed66b2afdd1009928fc625d09", "88f37e8c06b034e972b65abcd55ebc753d49374be801006d98faec3f16512684"),
     "dobby": ("jmpews/Dobby", "5dfc8546954ce3b3198132ab13fddb89ee92cdd7", "01a417233c40929aa21098c8a9724c00f6f05b5cde3f11abcac84b8e00053748"),
+    "xz_embedded": ("tukaani-project/xz-embedded", "52f2742ffcc8e19ad8fed94c03b8b16337b28bd0", "971cb85cda03d4280c801671cf8f3fcbd7e1d194e90db6cc8fc4acc8f57a61dc"),
 }
 CXX_URL = "https://repo.maven.apache.org/maven2/org/lsposed/libcxx/libcxx/30.0.16248370/libcxx-30.0.16248370.aar"
 CXX_HASH = "8bb6839964cdd5b814255c2674a9bb4a7ba5a6b2e15284c307694a571e8d5f7c"
@@ -62,7 +63,7 @@ def build(target: str, sdk: Path, ndk: Path) -> Path:
     abi = {"aarch64-linux-android": "arm64-v8a", "x86_64-linux-android": "x86_64"}[target]
     out = ROOT / "target" / "engineer-bridge" / target
     out.mkdir(parents=True, exist_ok=True)
-    lsplant, dex, phmap, dobby = (source(name) for name in SOURCES)
+    lsplant, dex, phmap, dobby, xz_embedded = (source(name) for name in SOURCES)
     for origin, destination in [
         (dex, lsplant / "lsplant/src/main/jni/external/dex_builder"),
         (phmap, lsplant / "lsplant/src/main/jni/external/dex_builder/external/parallel_hashmap"),
@@ -114,12 +115,13 @@ def build(target: str, sdk: Path, ndk: Path) -> Path:
          f"-DCMAKE_MAKE_PROGRAM={ninja}", f"-DCMAKE_TOOLCHAIN_FILE={ndk}/build/cmake/android.toolchain.cmake",
          f"-DANDROID_ABI={abi}", "-DANDROID_PLATFORM=android-26", "-DANDROID_STL=none",
          "-DCMAKE_BUILD_TYPE=Release", f"-DOMK_LSPLANT={lsplant}", f"-DOMK_DOBBY={dobby_prefab}",
-         f"-DOMK_CXX={cxx}", f"-DOMK_GENERATED={out}"])
+         f"-DOMK_CXX={cxx}", f"-DOMK_XZ={xz_embedded}", f"-DOMK_GENERATED={out}"])
     run([cmake, "--build", out / "native", "--target", "omk_engineer", "--parallel", "4"])
     licenses = out / "licenses"
     licenses.mkdir(exist_ok=True)
     for name, path in [("LSPlant", lsplant / "LICENSE"), ("Dobby", dobby / "LICENSE"),
-                       ("DexBuilder", dex / "LICENSE"), ("parallel-hashmap", phmap / "LICENSE")]:
+                       ("DexBuilder", dex / "LICENSE"), ("parallel-hashmap", phmap / "LICENSE"),
+                       ("xz-embedded", xz_embedded / "COPYING")]:
         shutil.copyfile(path, licenses / f"{name}.txt")
     llvm_license = download("LLVM-LICENSE-7f0a601b.txt",
         "https://raw.githubusercontent.com/LSPosed/libcxx/7f0a601bc96423a02d8cf141f0cfe1f398aeda01/LICENSE.TXT",

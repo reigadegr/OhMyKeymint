@@ -11,8 +11,8 @@ use kmr_common::{
     runtime::fs::atomic_replace_preserving_metadata,
 };
 use pif_common::{
-    parse_catalog, validate_product, DeviceEntry, PifProfile, MAX_CATALOG_BYTES, MAX_PROFILE_BYTES,
-    MAX_PROP_BYTES,
+    parse_catalog, validate_product, DeviceEntry, PifImportDefaults, PifProfile, MAX_CATALOG_BYTES,
+    MAX_PROFILE_BYTES, MAX_PROP_BYTES,
 };
 use serde::Serialize;
 use ureq::http::Uri;
@@ -20,13 +20,15 @@ use ureq::http::Uri;
 use crate::{root_path, security_patch, webui_http};
 
 const PROFILE_PATH: &str = root_path!("data/pif_fingerprint.json");
-// GitHub Raw has a short cache window for the bot branch. Keep jsDelivr as a
-// fallback for devices that cannot reach GitHub directly, rather than making
-// a week-old CDN response the normal source for a daily feed.
-const PRIMARY_BASE: &str = "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot";
-const FALLBACK_BASE: &str = "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot";
+// Match the source order used by upstream PlayIntegrityFix's WebUI device feed.
+const JSDELIVR_BASE: &str = "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot";
+const RAW_BASE: &str = "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot";
+const MIRROR_BASE: &str =
+    "https://gh.sevencdn.com/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot";
+const FEED_BASES: [&str; 3] = [JSDELIVR_BASE, RAW_BASE, MIRROR_BASE];
 const JSDELIVR_HOSTS: [&str; 2] = ["fastly.jsdelivr.net", "cdn.jsdelivr.net"];
 const RAW_HOST: &str = "raw.githubusercontent.com";
+const MIRROR_HOST: &str = "gh.sevencdn.com";
 const MAX_REDIRECTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -115,12 +117,48 @@ pub fn apply_fingerprint(
     profile.spoof_build = spoof_build;
     profile.spoof_props = spoof_props;
     profile.spoof_vending_build = spoof_vending_build;
+    persist_and_activate(&profile)
+}
 
+pub fn import_fingerprint(
+    contents: &[u8],
+    spoof_build: bool,
+    spoof_props: bool,
+    spoof_vending_build: bool,
+) -> Result<String> {
+    let defaults = PifImportDefaults { spoof_build, spoof_props, spoof_vending_build };
+    let profile = PifProfile::from_import(contents, defaults)
+        .map_err(anyhow::Error::msg)
+        .context("imported PIF profile failed validation")?;
+    persist_and_activate(&profile)
+}
+
+pub fn update_options(
+    spoof_build: bool,
+    spoof_props: bool,
+    spoof_vending_build: bool,
+) -> Result<String> {
     let path = Path::new(PROFILE_PATH);
     let _lock = security_patch::acquire_data_operation_lock(path)?;
-    persist_profile(path, &profile, KEYSTORE_UID, KEYSTORE_GID)?;
+    let Some(mut profile) = load_profile(path)? else {
+        bail!("PIF profile is not enabled");
+    };
+    profile.spoof_build = spoof_build;
+    profile.spoof_props = spoof_props;
+    profile.spoof_vending_build = spoof_vending_build;
+    persist_locked_and_activate(path, &profile)
+}
+
+fn persist_and_activate(profile: &PifProfile) -> Result<String> {
+    let path = Path::new(PROFILE_PATH);
+    let _lock = security_patch::acquire_data_operation_lock(path)?;
+    persist_locked_and_activate(path, profile)
+}
+
+fn persist_locked_and_activate(path: &Path, profile: &PifProfile) -> Result<String> {
+    persist_profile(path, profile, KEYSTORE_UID, KEYSTORE_GID)?;
     refresh_target_processes()?;
-    state_json(Some(&profile))
+    state_json(Some(profile))
 }
 
 pub fn disable_fingerprint() -> Result<String> {
@@ -138,8 +176,6 @@ fn download_catalog() -> Result<Vec<DeviceEntry>> {
 
 fn download_feed(resource: &FeedResource) -> Result<String> {
     let relative = resource.relative_path();
-    let primary = format!("{PRIMARY_BASE}/{relative}");
-    let fallback = format!("{FALLBACK_BASE}/{relative}");
     let policy = webui_http::DownloadPolicy {
         resource: resource.label(),
         redirect_allowlist: "the fixed PlayIntegrityFix feed paths",
@@ -150,21 +186,29 @@ fn download_feed(resource: &FeedResource) -> Result<String> {
         connect_timeout: CONNECT_TIMEOUT,
     };
 
-    let fetch = |url: &str| -> Result<String> {
-        let uri: Uri =
-            url.parse().with_context(|| format!("{} URL is invalid", resource.label()))?;
+    let mut failures = Vec::with_capacity(FEED_BASES.len());
+    for base in FEED_BASES {
+        let url = format!("{base}/{relative}");
+        let uri: Uri = match url.parse() {
+            Ok(uri) => uri,
+            Err(error) => {
+                failures.push(format!("{base}: invalid URL: {error}"));
+                continue;
+            }
+        };
         if !is_allowed_feed_uri(&uri, resource) {
-            bail!("{} URL is outside the fixed feed paths", resource.label());
+            failures.push(format!("{base}: URL is outside the fixed feed paths"));
+            continue;
         }
-        webui_http::download_https_utf8(uri, &policy, |uri| is_allowed_feed_uri(uri, resource))
-    };
-
-    match fetch(&primary) {
-        Ok(contents) => Ok(contents),
-        Err(primary_error) => fetch(&fallback).with_context(|| {
-            format!("both PIF feed sources failed; primary source error: {primary_error:#}")
-        }),
+        match webui_http::download_https_utf8(uri, &policy, |uri| {
+            is_allowed_feed_uri(uri, resource)
+        }) {
+            Ok(contents) => return Ok(contents),
+            Err(error) => failures.push(format!("{base}: {error:#}")),
+        }
     }
+
+    Err(anyhow!("all PIF feed sources failed for {}: {}", relative, failures.join("; ")))
 }
 
 fn is_allowed_feed_uri(uri: &Uri, resource: &FeedResource) -> bool {
@@ -187,9 +231,12 @@ fn is_allowed_feed_uri(uri: &Uri, resource: &FeedResource) -> bool {
     let relative = resource.relative_path();
     let jsdelivr_path = format!("/gh/KOWX712/PlayIntegrityFix@bot/{relative}");
     let raw_path = format!("/KOWX712/PlayIntegrityFix/bot/{relative}");
+    let mirror_path =
+        format!("/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/{relative}");
     (JSDELIVR_HOSTS.iter().any(|allowed| host.eq_ignore_ascii_case(allowed))
         && uri.path() == jsdelivr_path)
         || (host.eq_ignore_ascii_case(RAW_HOST) && uri.path() == raw_path)
+        || (host.eq_ignore_ascii_case(MIRROR_HOST) && uri.path() == mirror_path)
 }
 
 fn state_json(profile: Option<&PifProfile>) -> Result<String> {
@@ -335,6 +382,7 @@ mod tests {
             "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot/device_list.json",
             "https://cdn.jsdelivr.net:443/gh/KOWX712/PlayIntegrityFix@bot/device_list.json",
             "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
+            "https://gh.sevencdn.com/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
         ] {
             assert!(is_allowed_feed_uri(&url.parse().unwrap(), &catalog), "{url}");
         }
@@ -345,8 +393,33 @@ mod tests {
             "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@master/device_list.json",
             "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot/device_list.json?x=1",
             "https://fastly.jsdelivr.net.evil.example/gh/KOWX712/PlayIntegrityFix@bot/device_list.json",
+            "http://gh.sevencdn.com/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
+            "https://gh.sevencdn.com:444/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
+            "https://gh.sevencdn.com/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/master/device_list.json",
+            "https://gh.sevencdn.com/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json?x=1",
+            "https://gh.sevencdn.com.evil.example/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_list.json",
         ] {
             assert!(!is_allowed_feed_uri(&url.parse().unwrap(), &catalog), "{url}");
+        }
+    }
+
+    #[test]
+    fn feed_sources_follow_the_upstream_webui_order() {
+        let profile = FeedResource::Profile("cheetah_beta".to_string());
+        let relative = profile.relative_path();
+        let urls: Vec<String> =
+            FEED_BASES.iter().map(|base| format!("{base}/{relative}")).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://fastly.jsdelivr.net/gh/KOWX712/PlayIntegrityFix@bot/device_prop/cheetah_beta.prop".to_string(),
+                "https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_prop/cheetah_beta.prop".to_string(),
+                "https://gh.sevencdn.com/https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_prop/cheetah_beta.prop".to_string(),
+            ]
+        );
+        for url in &urls {
+            let uri: Uri = url.parse().unwrap();
+            assert!(is_allowed_feed_uri(&uri, &profile), "{url}");
         }
     }
 
@@ -373,7 +446,7 @@ mod tests {
         assert_eq!(state_json(None).unwrap(), r#"{"enabled":false}"#);
         assert_eq!(
             state_json(Some(&profile)).unwrap(),
-            r#"{"enabled":true,"model":"Pixel 6","product":"oriole_beta","fingerprint":"google/oriole_beta/oriole:CANARY/ZP11.260717.006/16004061:user/release-keys","security_patch":"2026-08-05","device_initial_sdk_int":32,"spoof_build":true,"spoof_props":true,"spoof_vending_build":false}"#
+            r#"{"enabled":true,"model":"Pixel 6","product":"oriole_beta","fingerprint":"google/oriole_beta/oriole:CANARY/ZP11.260717.006/16004061:user/release-keys","security_patch":"2026-08-05","device_initial_sdk_int":32,"spoof_build":true,"spoof_props":true,"spoof_vending_build":true}"#
         );
     }
 
