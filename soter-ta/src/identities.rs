@@ -14,7 +14,7 @@ use std::{
     time::SystemTime,
 };
 
-use rand_core::{OsRng, RngCore};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -294,7 +294,7 @@ fn change_at(root: &Path, change: Change) -> Result<Config, String> {
             }
             let state = TaState::generate_local().ok_or("Cannot generate local SOTER material")?;
             let mut bytes = [0; 16];
-            OsRng.fill_bytes(&mut bytes);
+            rand::rng().fill_bytes(&mut bytes);
             let id = hex::encode(bytes);
             write(&root.join(format!("{id}.json")), &state.to_json())?;
             config.identities.push(Identity { id, name: name.trim().into(), cpu_id: state.cpu_id });

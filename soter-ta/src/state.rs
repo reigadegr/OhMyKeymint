@@ -9,7 +9,7 @@ use openssl::{
     pkey::{PKey, Private, Public},
     rsa::Rsa,
 };
-use rand_core::{OsRng, RngCore};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::blob;
@@ -146,7 +146,7 @@ pub struct TaState {
 impl TaState {
     /// Fresh local state: new device id and a new device signing key.
     pub fn generate_local() -> Option<Self> {
-        let mut rng = OsRng;
+        let mut rng = rand::rng();
         let mut id = [0u8; 12];
         rng.fill_bytes(&mut id);
         Some(Self {
@@ -236,7 +236,7 @@ impl TaState {
         if let Some(id) = self.fingerprints.get(&uid) {
             return id.clone();
         }
-        let value = OsRng.next_u32() % 100_000_000;
+        let value = rand::rng().next_u32() % 100_000_000;
         let id = format!("7{value:08}");
         self.fingerprints.insert(uid, id.clone());
         id
@@ -420,7 +420,7 @@ impl TaState {
             return (SOTER_ERR_TA_UNAVAILABLE, 0);
         }
         let session = loop {
-            let candidate = OsRng.next_u64() & i64::MAX as u64;
+            let candidate = rand::rng().next_u64() & i64::MAX as u64;
             if candidate != 0 && !self.sessions.contains_key(&candidate) {
                 break candidate;
             }
