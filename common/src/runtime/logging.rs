@@ -22,15 +22,13 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{eprintln, format, vec::Vec};
 
 use anyhow::{anyhow, Context as _};
 use log::{Level, LevelFilter, Log, Metadata as LogMetadata, Record};
-use log4rs::append::console::ConsoleAppender;
 use log4rs::append::Append;
 use log4rs::config::{Appender, Config, Root};
-use log4rs::encode::pattern::PatternEncoder;
 use log4rs::encode::{writer::simple::SimpleWriter, Encode};
 
 pub const DEFAULT_MAX_LOG_SIZE_BYTES: u64 = 4 * 1024 * 1024;
@@ -392,9 +390,92 @@ impl Drop for FileLockGuard {
     }
 }
 
+/// Fixed-format log line: `YYYY-MM-DD HH:MM:SS UTC [LEVEL] target - message`.
+///
+/// Replaces log4rs' pattern encoder, whose `pattern_encoder` feature pulls in
+/// the unmaintained `chrono` crate. Only the fields this project used are kept.
+#[derive(Debug, Clone, Copy)]
+struct LineEncoder {
+    decorated: bool,
+}
+
+impl LineEncoder {
+    const fn decorated() -> Self {
+        Self { decorated: true }
+    }
+
+    /// Message and newline only, used by the appender tests.
+    #[cfg(test)]
+    const fn message_only() -> Self {
+        Self { decorated: false }
+    }
+}
+
+impl Encode for LineEncoder {
+    fn encode(&self, w: &mut dyn log4rs::encode::Write, record: &Record<'_>) -> anyhow::Result<()> {
+        if self.decorated {
+            write!(
+                w,
+                "{} [{}] {} - {}\n",
+                utc_stamp(),
+                record.level(),
+                record.target(),
+                record.args()
+            )?;
+        } else {
+            write!(w, "{}\n", record.args())?;
+        }
+        Ok(())
+    }
+}
+
+/// `ConsoleAppender` replacement, so stdio logging does not require the
+/// `console_appender` feature (and its `chrono` dependency).
+#[derive(Debug)]
+struct StdoutAppender {
+    encoder: Box<dyn Encode>,
+}
+
+impl Append for StdoutAppender {
+    fn append(&self, record: &Record<'_>) -> anyhow::Result<()> {
+        let mut out = SimpleWriter(io::stdout().lock());
+        self.encoder.encode(&mut out, record)
+    }
+
+    fn flush(&self) {
+        let _ = io::stdout().flush();
+    }
+}
+
+fn utc_stamp() -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+/// Days since the Unix epoch to a civil date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 { month_prime + 3 } else { month_prime - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 pub fn build_console_file_config<P: AsRef<Path>>(
     file_path: P,
-    pattern: &str,
     level: LevelFilter,
     error_prefix: &str,
 ) -> anyhow::Result<(Config, bool)> {
@@ -404,8 +485,7 @@ pub fn build_console_file_config<P: AsRef<Path>>(
         .map(|target| target != Path::new("/dev/null"))
         .unwrap_or(true)
     {
-        let stdout =
-            ConsoleAppender::builder().encoder(Box::new(PatternEncoder::new(pattern))).build();
+        let stdout = StdoutAppender { encoder: Box::new(LineEncoder::decorated()) };
         builder = builder.appender(Appender::builder().build("stdout", Box::new(stdout)));
         root = root.appender("stdout");
     }
@@ -422,7 +502,7 @@ pub fn build_console_file_config<P: AsRef<Path>>(
     }
 
     let file_logging_ready =
-        match LockedRotatingFileAppender::new(path, Box::new(PatternEncoder::new(pattern))) {
+        match LockedRotatingFileAppender::new(path, Box::new(LineEncoder::decorated())) {
             Ok(file) => {
                 builder = builder.appender(Appender::builder().build("file", Box::new(file)));
                 root = root.appender("file");
@@ -612,8 +692,7 @@ mod tests {
         fs::write(&lock_path, b"legacy").unwrap();
 
         let appender =
-            LockedRotatingFileAppender::new(&path, Box::new(PatternEncoder::new("{m}{n}")))
-                .unwrap();
+            LockedRotatingFileAppender::new(&path, Box::new(LineEncoder::message_only())).unwrap();
         append_message(&appender, "hello");
 
         assert_eq!(log_lines(&path), ["hello"]);
@@ -627,7 +706,7 @@ mod tests {
         let parent = path.parent().unwrap();
         let appender = LockedRotatingFileAppender::with_max_size(
             &path,
-            Box::new(PatternEncoder::new("{m}{n}")),
+            Box::new(LineEncoder::message_only()),
             8,
         )
         .unwrap();
@@ -647,13 +726,13 @@ mod tests {
         let parent = path.parent().unwrap();
         let first = LockedRotatingFileAppender::with_max_size(
             &path,
-            Box::new(PatternEncoder::new("{m}{n}")),
+            Box::new(LineEncoder::message_only()),
             8,
         )
         .unwrap();
         let second = LockedRotatingFileAppender::with_max_size(
             &path,
-            Box::new(PatternEncoder::new("{m}{n}")),
+            Box::new(LineEncoder::message_only()),
             8,
         )
         .unwrap();

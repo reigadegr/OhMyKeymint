@@ -26,7 +26,7 @@ use std::{
 };
 use std::{
     marker::PhantomData,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Represents a Watchdog record. It can be created with `Watchdog::watch` or
@@ -68,9 +68,35 @@ impl Record {
     // the watchdog started), but it's _really_ useful to get a starting wall time for overrunning
     // watchdogs.
     fn started_utc(&self) -> String {
-        let started_utc = chrono::Utc::now() - self.started.elapsed();
-        format!("{}", started_utc.format("%m-%d %H:%M:%S%.3f UTC"))
+        let now = SystemTime::now();
+        let started = now.checked_sub(self.started.elapsed()).unwrap_or(now);
+        let since = started.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let seconds = since.as_secs();
+        let (_, month, day) = civil_from_days((seconds / 86_400) as i64);
+        let rest = seconds % 86_400;
+        format!(
+            "{month:02}-{day:02} {:02}:{:02}:{:02}.{:03} UTC",
+            rest / 3_600,
+            rest % 3_600 / 60,
+            rest % 60,
+            since.subsec_millis()
+        )
     }
+}
+
+/// Days since the Unix epoch to a civil date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 { month_prime + 3 } else { month_prime - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 struct WatchdogState {

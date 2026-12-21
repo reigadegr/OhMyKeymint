@@ -18,7 +18,7 @@ kmr-wire = { path = "wire", version = "0.1.0" }
 libc = "0.2.190"
 prost = "0.14.4"
 hex = "0.4.3"
-log4rs = { version = "1.4.0", default-features = false, features = ["console_appender"] }
+log4rs = { version = "1.4.0", default-features = false, features = ["simple_writer"] }
 log = "0.4.34"
 rsbinder = { version = "0.14.0", features = ["android_12_plus", "rpc"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
